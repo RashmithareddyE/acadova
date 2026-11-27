@@ -1,6 +1,53 @@
 # Acadova project progress
 
-Updated: 2026-11-14
+Updated: 2026-11-18
+
+## Phase 6: Advanced Attendance, Dynamic Academic Calendar, Exam Integration & AI Copilot
+
+### Verified Working in the Repository
+
+1. **Manual Previous Attendance Entry for Mid-Semester Joiners**:
+   - Clean, dedicated "Add Previous Attendance" setup on the Attendance page.
+   - For every subject, student enters past conducted ($C_{prev}$) and attended ($A_{prev}$).
+   - Live calculation of previously missed ($M_{prev} = C_{prev} - A_{prev}$) and baseline attendance percentage ($A_{prev}/C_{prev} \times 100\%$).
+   - `attendanceCountedThrough` cutoff date picker allows students to set the exact date through which past classes are recorded.
+   - Non-destructive persistence in MongoDB (`Subject.initialConducted`, `Subject.initialAttended`, `Subject.attendanceCountedThrough`).
+   - Overlap detection returns an informative notice and preserves all historical logs.
+
+2. **Double-Counting Prevention**:
+   - Attendance calculations in `projectSemesterAttendance`, `todayDashboard`, and `attendanceController` filter daily attendance records by `record.date > subject.attendanceCountedThrough`.
+   - Records on or before the cutoff date remain intact in history but are excluded from cumulative sum calculations, preventing double-counting.
+   - Total conducted = $C_{baseline} + C_{newDaily}$
+   - Total attended = $A_{baseline} + A_{newDaily}$
+   - 75% target recovery formula $\lceil (0.75 \times C - A)/0.25 \rceil$ and safe-miss formula $\lfloor (A - 0.75 \times C)/0.75 \rfloor$ dynamically reflect accurate values.
+
+3. **Class Attendance Actions: Present, Absent, Cancelled**:
+   - Direct action buttons on Today's Classes (Dashboard) and Attendance Page: `Mark Present`, `Mark Absent`, `Mark Cancelled`.
+   - Cancelled classes count as Conducted +0, Attended +0.
+   - Optional cancellation reasons: `faculty-unavailable` ("Faculty Unavailable"), `college-event` ("College Event / Fest"), `department-announcement` ("Department Announcement"), `other` ("Other").
+   - Status transitions (Present <-> Absent <-> Cancelled) supported on recorded cards.
+
+4. **Dynamic, Semester-Independent Academic Calendar Extraction**:
+   - Regex-based calendar extractor in `parseAcademicDocs.js` normalized for two-digit years (`26` -> `2026`), dot-separated date ranges (`12.10.2026 to 14.10.2026`), and Roman/Arabic semester keywords.
+   - Tested against Dayananda Sagar College of Engineering (DSCE) UG Calendar of Events reference (85 official working days, holidays, working Saturdays, CIEs, and SEE).
+   - Semester filtering preserves institutional shared holidays while isolating semester-specific commencement and CIEs.
+
+5. **Academic Calendar -> Examination Management Integration**:
+   - `Exam` collection extended: `subject` is optional (`default: null`), with fields `isPeriod: true`, `isTentative`, `endDate`, `academicYear`, `semester`, and `calendarEvent`.
+   - Calendar events of type `exam`, `practical-exam`, `assessment`, `tentative-exam` (or titles mentioning CIE, SEE, Practical Examination) automatically synchronize to `Exam` as Calendar-Derived Examination Periods without inventing fake subjects.
+   - Re-importing or updating calendar events updates existing periods with zero duplication.
+   - Exams view on `AcademicPage.jsx` clearly separates **Calendar-Derived Examination Periods** from **Subject-Specific Examination Schedule**.
+
+6. **AI Academic Copilot Verification**:
+   - Updated `copilotAssistant.js` to factor in baseline attendance and cutoff dates when answering student attendance queries.
+   - Accurately computes recovery classes and safe misses.
+
+7. **Automated Verification**:
+   - Created test suite `backend/test/verifyPhase6.js` (8/8 tests passed).
+   - All regression suites passing: `academicCalendarExtraction.test.js` (4/4), `attendanceCalculator.test.js` (13/13), `todayDashboard.test.js` (7/7), `verifyPhase2.js` (8/8), `verifyPhase3.js` (13/13), `verifyPhase4.js` (15/15), `copilotAssistant.test.js` (6/6).
+   - Frontend Vite production build passing (609ms).
+
+---
 
 ## Intelligent Academic Companion & Module Connection Phase
 
@@ -592,5 +639,42 @@ Root causes identified and addressed:
 - **Backend Tests**: `cd backend && node --test` -> **137 tests passed, 0 failures** across all 12 test suites.
 - **Frontend Unit Tests**: `cd frontend && node --test test/quickTask.test.js` -> **5 tests passed, 0 failures**.
 - **Frontend Production Build**: `cd frontend && npm.cmd run build` -> **Built successfully in 573ms** (46 modules transformed, zero errors/warnings).
+
+## Phase 5: Final Integration, Academic Intelligence & Project Readiness (2026-11-18)
+
+### 1. Backend Stability & Health
+- **Verified Route Registration & Server Boot**: `backend/app.js` and `backend/server.js` load without `MODULE_NOT_FOUND` errors. `backend/routes/noteRoutes.js` is correctly wired to `noteController.js` and mounted at `/api/notes` with JWT `protect` middleware.
+- **Mongoose Index Warning Fixed**: Eliminated duplicate `user` index warning in `backend/models/StudyPlanner.js` (`StudyPreferences`) by specifying a single unique index `{ user: 1 }, { unique: true }`.
+
+### 2. Attendance Matching & Duplicate Record Resolution
+- **Today's Classes Synchronization**: Corrected matching in `backend/controllers/attendanceController.js` (`getTodayDashboard`) and `backend/services/todayDashboard.js` (`buildTodayDashboard`).
+- **Slot & Subject Matching Architecture**:
+  - Priority 1: Matches attendance records to scheduled class slots by candidate entry IDs (accommodating duplicate or deduplicated timetable slots).
+  - Priority 2: Safely falls back to subject-level records on that date only when the subject has exactly one class today, strictly preventing cross-contamination across multiple classes of the same subject (Requirement 6).
+- **Duplicate Prevention**: `createRecord` in `attendanceController.js` performs an upsert check against existing unlinked subject records for that date to prevent double-counting.
+- **Frontend Reactive Actions (`frontend/src/pages/Dashboard.jsx`)**:
+  - When attendance is recorded: Displays explicit badge (`✓ Present` or `✗ Absent`), suppresses initial marking and planning actions, and provides intuitive `Change to Absent` / `Change to Present` and `Clear` controls.
+  - When unrecorded: Shows initial `Mark Present` and `Mark Absent` controls alongside planning intention buttons (`I'll Attend` / `I'll Miss`).
+  - Stale error state is cleared upon action, and `loadToday()` refreshes class status and summary counts immediately.
+
+### 3. Smart Academic Insights Engine
+- Implemented an executive **Smart Academic Insights** section on the Dashboard driven 100% by live student database records:
+  1. **Schedule Intelligence**: Dynamic class counts, lab hours, holiday alerts, and special working Saturday schedule messages.
+  2. **Attendance Intelligence**: Mathematically derived shortage warnings with consecutive recovery class counts (`ceil((0.75*C - A)/0.25)`) and safe-miss allowances.
+  3. **Assignment Intelligence**: Real-time detection of overdue tasks and tasks due today.
+  4. **Examination Awareness**: Nearest examination countdown indicator and timing.
+  5. **Syllabus Progress**: Overall curriculum completion percentage and pending topics count.
+  6. **Study Planning**: Planned session counts and total study duration for the day.
+
+### 4. AI Academic Copilot Enhancement
+- Enhanced `backend/services/copilotAssistant.js` to automatically inject student's saved personal notes into the OpenAI prompt context when asking technical or study questions.
+- Maintained curated local academic knowledge fallback covering DBMS (Normalization, ACID), Theory of Computation (DFA/NFA, Pumping Lemma), Operating Systems (Deadlocks), Computer Networks (OSI/TCP-IP), and study recommendations when API keys are absent.
+
+### 5. SDG Alignment & Documentation
+- Documented Acadova's alignment with **SDG 4 (Quality Education)**, **SDG 9 (Industry, Innovation & Infrastructure)**, and **SDG 10 (Reduced Inequalities)** in `README.md`.
+
+### 6. Verification Summary
+- **Backend Tests**: All test suites passing (`todayDashboard.test.js`, `attendanceCalculator.test.js`, `copilotAssistant.test.js`, `verifyPhase2.js`, `verifyPhase3.js`, `verifyPhase4.js`).
+- **Frontend Production Build**: `npm.cmd run build` succeeds cleanly in under 1 second with 0 errors.
 
 
