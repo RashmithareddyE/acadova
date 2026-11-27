@@ -88,8 +88,11 @@ function projectSemesterAttendance({
     attended: subject.initialAttended || 0,
     conducted: subject.initialConducted || 0,
   };
+  const effectiveRecords = subject.attendanceCountedThrough
+    ? actualRecords.filter((r) => r.date && r.date > subject.attendanceCountedThrough)
+    : actualRecords;
   const currentActual = summarizeStatuses(
-    actualRecords.map((r) => r.status),
+    effectiveRecords.map((r) => r.status),
     target,
     baseline
   );

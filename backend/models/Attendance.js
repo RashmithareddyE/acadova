@@ -7,6 +7,11 @@ const attendanceSchema = new mongoose.Schema({
   // Calendar date stored as YYYY-MM-DD to avoid timezone shifts on display.
   date: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
   status: { type: String, required: true, enum: ['present', 'absent', 'cancelled'] },
+  cancellationReason: {
+    type: String,
+    default: '',
+    enum: ['', 'faculty-unavailable', 'college-event', 'department-announcement', 'other'],
+  },
   notes: { type: String, trim: true, maxlength: 1000, default: '' },
 }, { timestamps: true });
 

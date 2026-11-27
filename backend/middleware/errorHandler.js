@@ -9,6 +9,21 @@ function notFound(req, res, next) {
 function normalizeError(err) {
   if (err instanceof AppError) return err;
 
+  // Custom status code attached to Error object (e.g. from document extraction validation)
+  if (Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 600) {
+    return new AppError(err.statusCode, err.message);
+  }
+
+  // MongoDB connection and buffering errors
+  if (
+    err.name === 'MongoServerSelectionError' ||
+    err.name === 'MongoNetworkError' ||
+    err.name === 'MongoTimeoutError' ||
+    (err.name === 'MongooseError' && /buffering timed out/i.test(err.message))
+  ) {
+    return new AppError(503, 'Database service is temporarily unavailable. Please verify MongoDB is running.');
+  }
+
   if (err.type === 'entity.parse.failed') return new AppError(400, 'Request body must be valid JSON.');
   if (err.type === 'entity.too.large') return new AppError(413, 'Request body is too large.');
 

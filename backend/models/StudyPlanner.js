@@ -14,7 +14,7 @@ commitmentSchema.pre('validate', function validateRange() {
 });
 
 const preferencesSchema = new mongoose.Schema({
-  ...ownership,
+  user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   availableHoursPerDay: { type: Number, min: 0.5, max: 12, required: true },
   studyStartTime: { type: String, required: true, match: timePattern },
   studyEndTime: { type: String, required: true, match: timePattern },
@@ -31,18 +31,18 @@ preferencesSchema.pre('validate', function validateRange() {
 
 const sessionSchema = new mongoose.Schema({
   ...ownership,
-  exam: { type: mongoose.Schema.Types.ObjectId, ref: 'Exam', required: true },
+  exam: { type: mongoose.Schema.Types.ObjectId, ref: 'Exam', default: null },
   subject: { type: mongoose.Schema.Types.ObjectId, ref: 'Subject', required: true },
-  topic: { type: mongoose.Schema.Types.ObjectId, ref: 'SyllabusTopic', required: true },
+  topic: { type: mongoose.Schema.Types.ObjectId, ref: 'SyllabusTopic', default: null },
   topicLabel: { type: String, required: true, trim: true, maxlength: 200 },
   date: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
   startTime: { type: String, required: true, match: timePattern },
   durationMinutes: { type: Number, required: true, min: 15, max: 180 },
   status: { type: String, enum: ['planned', 'completed', 'skipped'], default: 'planned' },
-  generated: { type: Boolean, default: true },
+  generated: { type: Boolean, default: false },
 }, { timestamps: true });
 sessionSchema.index({ user: 1, date: 1, startTime: 1 });
-sessionSchema.index({ user: 1, topic: 1, date: 1 }, { unique: true });
+sessionSchema.index({ user: 1, topic: 1, date: 1 }, { unique: true, sparse: true });
 
 module.exports = {
   StudyPreferences: mongoose.model('StudyPreferences', preferencesSchema),

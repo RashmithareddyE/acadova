@@ -21,8 +21,10 @@ const taskSchema = new mongoose.Schema({
   dueTime: { type: String, default: '', match: /^$|^([01]\d|2[0-3]):[0-5]\d$/ },
   priority: { type: String, enum: ['low', 'medium', 'high'], default: 'medium' },
   status: { type: String, enum: ['pending', 'completed'], default: 'pending' },
+  subject: { type: mongoose.Schema.Types.ObjectId, ref: 'Subject', default: null },
 }, { timestamps: true });
 
 taskSchema.index({ user: 1, status: 1, dueDate: 1 });
+taskSchema.index({ user: 1, subject: 1 });
 
 module.exports = mongoose.model('OrganizerTask', taskSchema);

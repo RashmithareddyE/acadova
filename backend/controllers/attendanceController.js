@@ -50,14 +50,23 @@ async function ownedReferences({ subjectId, timetableId, userId, date }) {
 
 function payload(body, now = new Date()) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AppError(400, 'Request body must be an object.');
-  const { subject, timetableEntry, date, status, notes = '' } = body;
+  const { subject, timetableEntry, date, status, notes = '', cancellationReason = '' } = body;
   if (!subject) throw new AppError(400, 'Subject is required.', { subject: 'Subject is required.' });
   if (!validDate(date)) throw new AppError(400, 'Enter a valid class date (YYYY-MM-DD).', { date: 'Enter a valid date.' });
   if (!STATUSES.includes(status)) throw new AppError(400, 'Choose Present, Absent, or Cancelled.', { status: 'Choose a valid attendance status.' });
   const today = applicationDateString(now);
   if (date > today && status !== 'cancelled') throw new AppError(400, 'Future classes are projections, not completed attendance. Only a known cancellation can be recorded ahead of time.', { status: 'Future planned absences are not saved as actual attendance.' });
   if (typeof notes !== 'string' || notes.length > 1000) throw new AppError(400, 'Notes must be 1000 characters or fewer.', { notes: 'Notes must be 1000 characters or fewer.' });
-  return { subject, timetableEntry: timetableEntry || null, date, status, notes: notes.trim() };
+  const validReasons = ['', 'faculty-unavailable', 'college-event', 'department-announcement', 'other'];
+  const reason = validReasons.includes(cancellationReason) ? cancellationReason : '';
+  return {
+    subject,
+    timetableEntry: timetableEntry || null,
+    date,
+    status,
+    cancellationReason: status === 'cancelled' ? reason : '',
+    notes: notes.trim(),
+  };
 }
 
 exports.listRecords = asyncHandler(async (req, res) => {
@@ -67,24 +76,35 @@ exports.listRecords = asyncHandler(async (req, res) => {
     filter.date = req.query.date;
   }
   if (req.query.subject) filter.subject = objectId(req.query.subject, 'subject');
-  const records = await Attendance.find(filter).sort({ date: -1, createdAt: -1 }).populate('subject', 'name code').populate('timetableEntry', 'weekday startTime endTime location');
+  if (req.query.status && STATUSES.includes(req.query.status)) filter.status = req.query.status;
+  const records = await Attendance.find(filter)
+    .sort({ date: -1, createdAt: -1 })
+    .populate('subject', 'name code')
+    .populate('timetableEntry', 'weekday startTime endTime location');
   res.json({ success: true, records });
 });
 
 exports.createRecord = asyncHandler(async (req, res) => {
   const values = payload(req.body);
   await ownedReferences({ subjectId: values.subject, timetableId: values.timetableEntry, userId: req.user.id, date: values.date });
-  let record;
-  try { record = await Attendance.create({ ...values, user: req.user.id }); }
-  catch (err) {
-    if (err.code === 11000) {
-      const msg = values.timetableEntry
-        ? 'Attendance is already recorded for this scheduled class on that date. Edit the existing record instead.'
-        : 'Attendance is already recorded for this subject on that date. Edit the existing record instead.';
-      throw new AppError(409, msg);
+
+  let record = null;
+  if (values.timetableEntry) {
+    record = await Attendance.findOne({ user: req.user.id, timetableEntry: values.timetableEntry, date: values.date });
+    if (!record) {
+      record = await Attendance.findOne({ user: req.user.id, subject: values.subject, date: values.date, timetableEntry: null });
     }
-    throw err;
+  } else {
+    record = await Attendance.findOne({ user: req.user.id, subject: values.subject, date: values.date, timetableEntry: null });
   }
+
+  if (record) {
+    Object.assign(record, values);
+    await record.save();
+  } else {
+    record = await Attendance.create({ ...values, user: req.user.id });
+  }
+
   await record.populate([{ path: 'subject', select: 'name code' }, { path: 'timetableEntry', select: 'weekday startTime endTime location' }]);
   res.status(201).json({ success: true, record });
 });
@@ -170,6 +190,7 @@ exports.getSummaries = asyncHandler(async (req, res) => {
         code: subject.code,
         initialConducted: subject.initialConducted || 0,
         initialAttended: subject.initialAttended || 0,
+        attendanceCountedThrough: subject.attendanceCountedThrough || null,
       },
       ...projection,
       ...attendanceInsight(projection),
@@ -196,39 +217,75 @@ exports.getTodayDashboard = asyncHandler(async (req, res) => {
   if (!validDate(date)) throw new AppError(400, 'Enter a valid dashboard date (YYYY-MM-DD).');
   const { start, end } = dateBounds(date);
   const userId = req.user.id;
-  const weekday = weekdayFor(date);
-  const [user, entries, holiday, exams, subjects, records] = await Promise.all([
+  let weekday = weekdayFor(date);
+
+  // Check if today has a special working day or working Saturday event
+  const specialDayEvent = await CalendarEvent.findOne({
+    user: userId,
+    type: { $in: ['working-saturday', 'special-working-day'] },
+    date: { $lt: end },
+    $or: [
+      { endDate: { $gte: start } },
+      { endDate: null, date: { $gte: start } },
+    ],
+  });
+
+  if (specialDayEvent) {
+    const titleLower = (specialDayEvent.title || '').toLowerCase();
+    if (/monday/i.test(titleLower)) weekday = 0;
+    else if (/tuesday/i.test(titleLower)) weekday = 1;
+    else if (/wednesday/i.test(titleLower)) weekday = 2;
+    else if (/thursday/i.test(titleLower)) weekday = 3;
+    else if (/friday/i.test(titleLower)) weekday = 4;
+    else weekday = 5; // Saturday
+  }
+
+  // Check if today is a holiday (special working days take precedence)
+  const holiday = specialDayEvent ? null : await CalendarEvent.findOne({
+    user: userId,
+    type: { $in: ['holiday', 'cancelled-class'] },
+    date: { $lt: end },
+    $or: [
+      { endDate: { $gte: start } },
+      { endDate: null, date: { $gte: start } },
+    ],
+  }).sort({ date: 1 });
+
+  const [user, entries, exams, subjects, records, hasTimetable] = await Promise.all([
     User.findById(userId).select('attendanceTarget'),
     TimetableEntry.find({ user: userId, weekday }).populate('subject', 'name code teacher').sort({ startTime: 1 }),
-    CalendarEvent.findOne({
-      user: userId,
-      type: 'holiday',
-      date: { $lt: end },
-      $or: [
-        { endDate: { $gte: start } },
-        { endDate: null, date: { $gte: start } },
-      ],
-    }).sort({ date: 1 }),
     Exam.find({ user: userId, date: { $gte: start } })
       .populate('subject', 'name code')
       .sort({ date: 1, startTime: 1 })
       .limit(5),
     Subject.find({ user: userId }).sort({ name: 1 }),
     Attendance.find({ user: userId }).select('subject status timetableEntry date'),
+    TimetableEntry.exists({ user: userId }),
   ]);
   const target = user?.attendanceTarget || 75;
   const entryIds = entries.map((entry) => entry._id);
   const [classRecords, intentions] = await Promise.all([
-    entryIds.length
-      ? Attendance.find({ user: userId, date, timetableEntry: { $in: entryIds } })
-      : [],
+    Attendance.find({ user: userId, date }),
     entryIds.length
       ? ClassIntention.find({ user: userId, date, timetableEntry: { $in: entryIds } })
       : [],
   ]);
   res.json({
     success: true,
-    ...buildTodayDashboard({ date, weekday, target, entries, holiday, exams, subjects, records, classRecords, intentions }),
+    ...buildTodayDashboard({
+      date,
+      weekday,
+      target,
+      entries,
+      holiday,
+      exams,
+      subjects,
+      records,
+      classRecords,
+      intentions,
+      hasTimetable: Boolean(hasTimetable),
+      specialDayEvent,
+    }),
   });
 });
 
@@ -244,7 +301,15 @@ exports.setIntention = asyncHandler(async (req, res) => {
   const entry = await TimetableEntry.findOne({ _id: timetableEntry, user: req.user.id });
   if (!entry) throw new AppError(404, 'Scheduled class not found in your timetable.');
   if (entry.weekday !== weekdayFor(date)) throw new AppError(400, 'This class is not scheduled for the selected date.');
-  if (await Attendance.exists({ user: req.user.id, timetableEntry, date })) {
+  const actualExists = await Attendance.exists({
+    user: req.user.id,
+    date,
+    $or: [
+      { timetableEntry },
+      { subject: entry.subject, timetableEntry: null },
+    ],
+  });
+  if (actualExists) {
     throw new AppError(409, 'Actual attendance is already recorded for this class. Update the attendance record instead.');
   }
   let plan;
@@ -353,8 +418,15 @@ exports.getSchedule = asyncHandler(async (req, res) => {
         date,
         timetableEntry: entry,
         subject: entry.subject,
-        record: record || null,
+        subjectId: (entry.subject?._id || entry.subject)?.toString(),
+        subjectName: entry.subject?.name || '',
+        subjectCode: entry.subject?.code || '',
+        startTime: entry.startTime,
+        endTime: entry.endTime,
         faculty: entry.teacher || entry.subject?.teacher || '',
+        sessionType: entry.sessionType || 'lecture',
+        studentId: req.user.id,
+        record: record || null,
         location: entry.location || '',
       };
     });
@@ -364,10 +436,54 @@ exports.getSchedule = asyncHandler(async (req, res) => {
 });
 
 exports.setBaseline = asyncHandler(async (req, res) => {
-  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+  if (!req.body || typeof req.body !== 'object') {
     throw new AppError(400, 'Request body must be an object.');
   }
-  const { subject: subjectId, initialConducted, initialAttended, percentage } = req.body;
+
+  // Support bulk baseline updates: { baselines: [ ... ] }
+  if (Array.isArray(req.body.baselines)) {
+    const updated = [];
+    let totalOverlaps = 0;
+    for (const item of req.body.baselines) {
+      if (!item.subject) continue;
+      objectId(item.subject, 'subject');
+      const subject = await Subject.findOne({ _id: item.subject, user: req.user.id });
+      if (!subject) continue;
+
+      const cond = Number(item.initialConducted) || 0;
+      const att = Number(item.initialAttended) || 0;
+
+      if (!Number.isInteger(cond) || cond < 0) throw new AppError(400, `Conducted classes for ${subject.code} must be a whole non-negative number.`);
+      if (!Number.isInteger(att) || att < 0) throw new AppError(400, `Attended classes for ${subject.code} must be a whole non-negative number.`);
+      if (att > cond) throw new AppError(400, `Attended classes cannot exceed conducted classes for ${subject.code}.`);
+
+      subject.initialConducted = cond;
+      subject.initialAttended = att;
+      if (item.attendanceCountedThrough !== undefined) {
+        if (item.attendanceCountedThrough && !validDate(item.attendanceCountedThrough)) {
+          throw new AppError(400, 'Enter a valid cutoff date (YYYY-MM-DD).');
+        }
+        subject.attendanceCountedThrough = item.attendanceCountedThrough || null;
+      }
+      await subject.save();
+
+      if (subject.attendanceCountedThrough) {
+        const overlapCount = await Attendance.countDocuments({
+          user: req.user.id,
+          subject: subject._id,
+          date: { $lte: subject.attendanceCountedThrough },
+        });
+        totalOverlaps += overlapCount;
+      }
+      updated.push(subject);
+    }
+    const overlapWarning = totalOverlaps > 0
+      ? `${totalOverlaps} existing attendance record(s) on or before the cutoff date(s) were detected and will be preserved without double-counting.`
+      : null;
+    return res.json({ success: true, count: updated.length, subjects: updated, overlapWarning });
+  }
+
+  const { subject: subjectId, initialConducted, initialAttended, percentage, attendanceCountedThrough } = req.body;
   objectId(subjectId, 'subject');
   const subject = await Subject.findOne({ _id: subjectId, user: req.user.id });
   if (!subject) throw new AppError(404, 'Subject not found in your account.');
@@ -409,9 +525,27 @@ exports.setBaseline = asyncHandler(async (req, res) => {
 
   subject.initialConducted = cond;
   subject.initialAttended = att;
+  if (attendanceCountedThrough !== undefined) {
+    if (attendanceCountedThrough && !validDate(attendanceCountedThrough)) {
+      throw new AppError(400, 'Enter a valid cutoff date (YYYY-MM-DD).');
+    }
+    subject.attendanceCountedThrough = attendanceCountedThrough || null;
+  }
   await subject.save();
 
-  res.json({ success: true, subject });
+  let overlapWarning = null;
+  if (subject.attendanceCountedThrough) {
+    const overlapCount = await Attendance.countDocuments({
+      user: req.user.id,
+      subject: subject._id,
+      date: { $lte: subject.attendanceCountedThrough },
+    });
+    if (overlapCount > 0) {
+      overlapWarning = `${overlapCount} attendance record(s) on or before ${subject.attendanceCountedThrough} were detected. These historical records will be preserved for your history, but will not be double-counted with your baseline attendance.`;
+    }
+  }
+
+  res.json({ success: true, subject, overlapWarning });
 });
 
 exports.project = asyncHandler(async (req, res) => {

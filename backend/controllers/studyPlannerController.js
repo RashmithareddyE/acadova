@@ -225,4 +225,69 @@ exports.deleteSession = asyncHandler(async (req, res) => {
   res.json({ success: true });
 });
 
+exports.createSession = asyncHandler(async (req, res) => {
+  const { subject: subjectId, topic: topicId, topicLabel, exam: examId, date, startTime, durationMinutes, status = 'planned' } = req.body || {};
+
+  if (!mongoose.isValidObjectId(subjectId)) throw new AppError(400, 'Choose a valid subject.');
+  const subject = await Subject.findOne({ _id: subjectId, user: req.user.id });
+  if (!subject) throw new AppError(400, 'Subject not found in your account.');
+
+  if (!DATE.test(date || '')) throw new AppError(400, 'Enter a valid date (YYYY-MM-DD).');
+  if (!TIME.test(startTime || '')) throw new AppError(400, 'Enter a valid 24-hour start time (HH:MM).');
+  const dur = Number(durationMinutes);
+  if (!Number.isInteger(dur) || dur < 15 || dur > 180) throw new AppError(400, 'Duration must be between 15 and 180 minutes.');
+  if (!['planned', 'completed', 'skipped'].includes(status)) throw new AppError(400, 'Choose a valid status.');
+
+  let label = typeof topicLabel === 'string' && topicLabel.trim() ? topicLabel.trim() : 'General Revision';
+  let validTopicId = null;
+  if (topicId && mongoose.isValidObjectId(topicId)) {
+    const topic = await SyllabusTopic.findOne({ _id: topicId, user: req.user.id, subject: subjectId });
+    if (topic) {
+      validTopicId = topic._id;
+      label = topic.topic || label;
+    }
+  }
+
+  let validExamId = null;
+  if (examId && mongoose.isValidObjectId(examId)) {
+    const exam = await Exam.findOne({ _id: examId, user: req.user.id });
+    if (exam) validExamId = exam._id;
+  }
+
+  // Check collision with timetable classes
+  const weekday = (new Date(`${date}T00:00:00.000Z`).getUTCDay() + 6) % 7;
+  const classes = await TimetableEntry.find({ user: req.user.id, weekday }).populate('subject', 'name');
+  const sessionStartMin = toMinutes(startTime);
+  const sessionEndMin = sessionStartMin + dur;
+
+  for (const c of classes) {
+    const cStart = toMinutes(c.startTime);
+    const cEnd = toMinutes(c.endTime);
+    if (sessionStartMin < cEnd && sessionEndMin > cStart) {
+      throw new AppError(409, `This study session conflicts with your scheduled ${c.subject?.name || 'class'} (${c.startTime}–${c.endTime}).`);
+    }
+  }
+
+  const session = await StudySession.create({
+    user: req.user.id,
+    subject: subject._id,
+    topic: validTopicId,
+    topicLabel: label,
+    exam: validExamId,
+    date,
+    startTime,
+    durationMinutes: dur,
+    status,
+    generated: false,
+  });
+
+  await session.populate([
+    { path: 'exam', select: 'title date type' },
+    { path: 'subject', select: 'name code' },
+    { path: 'topic', select: 'unit topic progress completed' },
+  ]);
+
+  res.status(201).json({ success: true, session });
+});
+
 exports._validation = { validatePreferences, defaultPreferences, buildPlanPreview };

@@ -314,6 +314,15 @@ function pdfTextWords(items, viewport, pageOffset) {
   return { words, text: text.join('').trim() };
 }
 
+async function recognizePdfPageImage(buffer, worker) {
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO, preserve_interword_spaces: '1' });
+  const recognized = await worker.recognize(buffer, {}, { blocks: true });
+  return {
+    text: recognized.data.text.trim(),
+    words: collectWords(recognized.data.blocks || []),
+  };
+}
+
 async function extractPageImagesOrMasks(page) {
   const ops = await page.getOperatorList();
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -324,10 +333,24 @@ async function extractPageImagesOrMasks(page) {
     const fn = ops.fnArray[i];
     if (fn === OPS.paintImageMaskXObject) {
       const meta = ops.argsArray[i][0];
+      if (meta && typeof meta === 'object' && ((meta.width && meta.width < 300) || (meta.height && meta.height < 200))) {
+        continue;
+      }
       const maskName = typeof meta === 'string' ? meta : meta?.data;
       if (!maskName) continue;
-      const mask = await new Promise((resolve) => page.objs.get(maskName, resolve));
-      if (mask && mask.data && mask.width > 250 && mask.height > 80) {
+      const mask = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 1500);
+        try {
+          page.objs.get(maskName, (data) => {
+            clearTimeout(timer);
+            resolve(data);
+          });
+        } catch {
+          clearTimeout(timer);
+          resolve(null);
+        }
+      });
+      if (mask && mask.data && mask.width > 300 && mask.height > 200) {
         const width = mask.width;
         const height = mask.height;
         const bytesPerRow = Math.ceil(width / 8);
@@ -339,7 +362,15 @@ async function extractPageImagesOrMasks(page) {
             gray[y * width + x] = bit ? 0 : 255;
           }
         }
-        const pngBuf = await sharp(gray, { raw: { width, height, channels: 1 } }).png().toBuffer();
+        let sharpPipeline = sharp(gray, { raw: { width, height, channels: 1 } });
+        const maxDim = Math.max(width, height);
+        if (maxDim > 1600) {
+          sharpPipeline = sharpPipeline.resize({
+            width: Math.round(width * 1600 / maxDim),
+            withoutEnlargement: true,
+          });
+        }
+        const pngBuf = await sharpPipeline.png().toBuffer();
         imageBuffers.push(pngBuf);
       }
     }
@@ -350,14 +381,37 @@ async function extractPageImagesOrMasks(page) {
   for (let i = 0; i < ops.fnArray.length; i++) {
     const fn = ops.fnArray[i];
     if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject) {
-      const imgName = ops.argsArray[i][0];
+      const meta = ops.argsArray[i][0];
+      if (meta && typeof meta === 'object' && ((meta.width && meta.width < 300) || (meta.height && meta.height < 200))) {
+        continue;
+      }
+      const imgName = typeof meta === 'string' ? meta : meta?.data;
       if (!imgName) continue;
-      const img = await new Promise((resolve) => page.objs.get(imgName, resolve));
-      if (img && img.data && img.width > 250 && img.height > 80) {
+      const img = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 1500);
+        try {
+          page.objs.get(imgName, (data) => {
+            clearTimeout(timer);
+            resolve(data);
+          });
+        } catch {
+          clearTimeout(timer);
+          resolve(null);
+        }
+      });
+      if (img && img.data && img.width > 300 && img.height > 200) {
         const channels = img.kind === 1 ? 1 : (img.kind === 2 ? 3 : 4);
-        const pngBuf = await sharp(img.data, {
+        let sharpPipeline = sharp(img.data, {
           raw: { width: img.width, height: img.height, channels }
-        }).png().toBuffer();
+        });
+        const maxDim = Math.max(img.width, img.height);
+        if (maxDim > 1600) {
+          sharpPipeline = sharpPipeline.resize({
+            width: Math.round(img.width * 1600 / maxDim),
+            withoutEnlargement: true,
+          });
+        }
+        const pngBuf = await sharpPipeline.png().toBuffer();
         imageBuffers.push(pngBuf);
       }
     }
@@ -368,17 +422,22 @@ async function extractPageImagesOrMasks(page) {
 
 async function renderPdfPage(page, dependencies = {}) {
   if (dependencies.renderPage) return dependencies.renderPage(page);
-  const { createCanvas } = require('@napi-rs/canvas');
-  const initialViewport = page.getViewport({ scale: 1 });
-  const scale = Math.min(
-    2,
-    MAX_OCR_IMAGE_SIDE / Math.max(initialViewport.width, initialViewport.height),
-    Math.sqrt(MAX_OCR_IMAGE_PIXELS / (initialViewport.width * initialViewport.height))
-  );
-  const viewport = page.getViewport({ scale });
-  const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-  await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-  return canvas.toBuffer('image/png');
+  try {
+    const { createCanvas } = require('@napi-rs/canvas');
+    const initialViewport = page.getViewport({ scale: 1 });
+    const scale = Math.min(
+      2,
+      MAX_OCR_IMAGE_SIDE / Math.max(initialViewport.width, initialViewport.height),
+      Math.sqrt(MAX_OCR_IMAGE_PIXELS / (initialViewport.width * initialViewport.height))
+    );
+    const viewport = page.getViewport({ scale });
+    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+    return canvas.toBuffer('image/png');
+  } catch (err) {
+    console.warn('PDF canvas rendering failed gracefully:', err?.message || err);
+    return null;
+  }
 }
 
 async function extractPdf(buffer, dependencies = {}) {
@@ -418,11 +477,13 @@ async function extractPdf(buffer, dependencies = {}) {
         } catch {}
       }
 
-      const recognize = dependencies.recognizeTimetableImage || recognizeTimetableImage;
-      const worker = dependencies.worker || await getWorker();
+      const recognize = dependencies.recognizeTimetableImage || recognizePdfPageImage;
 
       for (const image of pageImages) {
-        const recognized = await recognize(image, worker);
+        const recognized = await withOcrQueue(async () => {
+          const worker = dependencies.worker || await getWorker();
+          return recognize(image, worker);
+        });
         if (recognized?.words?.length) {
           words.push(...recognized.words.map((word) => ({
             ...word,

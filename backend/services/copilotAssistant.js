@@ -3,6 +3,7 @@ const Attendance = require('../models/Attendance');
 const User = require('../models/User');
 const OrganizerTask = require('../models/OrganizerTask');
 const { StudySession } = require('../models/StudyPlanner');
+const Note = require('../models/Note');
 const { summarizeStatuses, attendanceInsight } = require('./attendanceCalculator');
 const { applicationDateString, timetableWeekdayForDate } = require('../utils/applicationDate');
 
@@ -85,7 +86,7 @@ function buildAttendanceAnswer(subject, summary, target) {
 
 async function buildContext(userId) {
   const todayIso = applicationDateString();
-  const [subjects, timetable, attendanceRecords, exams, syllabusTopics, studySessions, tasks, user] = await Promise.all([
+  const [subjects, timetable, attendanceRecords, exams, syllabusTopics, studySessions, tasks, notes, user] = await Promise.all([
     Subject.find({ user: userId }).sort({ name: 1 }).lean(),
     TimetableEntry.find({ user: userId }).populate('subject', 'name code').sort({ weekday: 1, startTime: 1 }).lean(),
     Attendance.find({ user: userId }).populate('subject', 'name code').sort({ date: -1 }).lean(),
@@ -93,6 +94,7 @@ async function buildContext(userId) {
     SyllabusTopic.find({ user: userId }).populate('subject', 'name code').sort({ unit: 1, topic: 1 }).lean(),
     StudySession.find({ user: userId, date: todayIso, status: 'planned' }).populate('subject', 'name code').populate('exam', 'title date type').populate('topic', 'unit topic').sort({ startTime: 1 }).lean(),
     OrganizerTask.find({ user: userId, status: 'pending' }).sort({ dueDate: 1, dueTime: 1 }).lean(),
+    Note.find({ user: userId }).populate('subject', 'name code').sort({ updatedAt: -1 }).lean(),
     User.findById(userId).select('attendanceTarget').lean(),
   ]);
 
@@ -104,6 +106,7 @@ async function buildContext(userId) {
     syllabusTopics,
     studySessions,
     tasks,
+    notes,
     target: user?.attendanceTarget || 75,
   };
 }
@@ -247,10 +250,18 @@ async function askAcademicQuestion({ userId, question }) {
 
   // 6. Notes Queries
   if (/\b(?:personal notes?|my notes?|notes)\b/i.test(text)) {
+    if (context.notes && context.notes.length > 0) {
+      const recent = context.notes.slice(0, 3).map((n) => `“${n.title}”${n.subject?.code ? ` (${n.subject.code})` : ''}`).join(', ');
+      return {
+        intent: 'notes',
+        answer: `You have ${context.notes.length} personal note${context.notes.length === 1 ? '' : 's'} saved: ${recent}. Open Personal Notes to review, search, or write new notes.`,
+        actions: [{ label: 'Open Personal Notes', to: '/notes' }],
+      };
+    }
     return {
       intent: 'notes',
-      answer: 'You can keep personal notes in your Organizer tasks and descriptions, on individual attendance records, and alongside exam details. Check the Organizer for your task notes.',
-      actions: [{ label: 'Open Organizer', to: '/organizer' }, { label: 'Open Exams', to: '/exams' }],
+      answer: 'You have no personal notes saved yet. Open the Personal Notes module to write notes organized by subject.',
+      actions: [{ label: 'Open Personal Notes', to: '/notes' }],
     };
   }
 
@@ -282,16 +293,23 @@ async function askAcademicQuestion({ userId, question }) {
       };
     }
 
-    const relevantRecords = context.attendanceRecords.filter((record) => {
+    let relevantRecords = context.attendanceRecords.filter((record) => {
       const id = record.subject?._id || record.subject;
       return String(id) === String(selectedSubject._id || selectedSubject.id);
     });
+    if (selectedSubject.attendanceCountedThrough) {
+      relevantRecords = relevantRecords.filter((record) => record.date && record.date > selectedSubject.attendanceCountedThrough);
+    }
     const statuses = relevantRecords.map((record) => record.status).filter(Boolean);
-    const summary = summarizeStatuses(statuses, context.target);
-    if (!statuses.length) {
+    const baseline = {
+      attended: selectedSubject.initialAttended || 0,
+      conducted: selectedSubject.initialConducted || 0,
+    };
+    const summary = summarizeStatuses(statuses, context.target, baseline);
+    if (!statuses.length && !baseline.conducted) {
       return {
         intent: 'attendance',
-        answer: `I do not have any attendance records for ${subjectLabel(selectedSubject)} yet. Add a class record in the attendance page to start tracking it.`,
+        answer: `I do not have any attendance records or baseline for ${subjectLabel(selectedSubject)} yet. Add a class record or previous attendance in the attendance page to start tracking it.`,
         actions: [{ label: 'View attendance', to: '/attendance' }],
       };
     }
@@ -326,11 +344,133 @@ async function askAcademicQuestion({ userId, question }) {
     };
   }
 
+  // 8. Academic Question Answering, Topic Explanations & Study Assistance (AI Copilot)
+  const aiAnswer = await callAiTutor(text, context);
+  if (aiAnswer) {
+    return {
+      intent: 'academic-ai',
+      answer: aiAnswer,
+      actions: [{ label: 'Open Study Planner', to: '/study-planner' }, { label: 'Open Personal Notes', to: '/notes' }],
+    };
+  }
+
+  const localAnswer = localAcademicKnowledge(text);
+  if (localAnswer) {
+    return localAnswer;
+  }
+
   return {
     intent: 'general',
-    answer: 'I can help with today\'s timetable, attendance, class targets, exams, assignments, syllabus progress, or your study plan. Try a question like “What classes do I have today?” or “What is my DBMS attendance?”',
+    answer: 'I can help with today\'s timetable, attendance, class targets, exams, assignments, syllabus progress, personal notes, or your study plan. Try a question like “What classes do I have today?”, “What is my DBMS attendance?”, or “Explain Normalization in DBMS”.',
     actions: [{ label: 'Open dashboard', to: '/dashboard' }, { label: 'Open Study Planner', to: '/study-planner' }],
   };
+}
+
+async function callAiTutor(question, context) {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey || apiKey.startsWith('sk-placeholder')) return null;
+
+  try {
+    const subjectsList = (context.subjects || []).map((s) => `${s.name} (${s.code || ''})`).join(', ');
+    const relevantNotes = (context.notes || []).filter((n) => {
+      const q = question.toLowerCase();
+      return (n.title && q.includes(n.title.toLowerCase())) ||
+             (n.subject?.name && q.includes(n.subject.name.toLowerCase())) ||
+             (n.tags && n.tags.some((t) => q.includes(t.toLowerCase())));
+    }).slice(0, 3);
+
+    let notesContext = '';
+    if (relevantNotes.length > 0) {
+      notesContext = `\nStudent's saved personal notes for reference:\n${relevantNotes.map((n) => `- ${n.title}: ${n.content.slice(0, 300)}`).join('\n')}`;
+    }
+
+    const systemPrompt = `You are Acadova's expert AI Academic Copilot for engineering students at Dayananda Sagar College of Engineering (DSCE), CSE.
+The student is currently enrolled in: ${subjectsList || 'Computer Science subjects'}.${notesContext}
+Answer academic questions, explain concepts, provide study tips, or clarify technical topics concisely, accurately, and helpfully in 2 to 3 structured paragraphs.`;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6000);
+
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'gpt-4o-mini',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: question },
+        ],
+        max_tokens: 500,
+        temperature: 0.6,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const answer = data.choices?.[0]?.message?.content;
+    return answer ? answer.trim() : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function localAcademicKnowledge(text) {
+  const q = text.toLowerCase();
+  if (/normalization|1nf|2nf|3nf|bcnf/i.test(q)) {
+    return {
+      intent: 'academic-topic',
+      answer: 'Normalization in DBMS reduces data redundancy and prevents insertion, update, and deletion anomalies. 1NF mandates atomic values; 2NF removes partial functional dependencies on a candidate key; 3NF removes transitive dependencies; BCNF enforces that for any functional dependency X → Y, X must be a superkey.',
+      actions: [{ label: 'Open Syllabus', to: '/syllabus' }, { label: 'Open Personal Notes', to: '/notes' }],
+    };
+  }
+  if (/acid|transaction/i.test(q)) {
+    return {
+      intent: 'academic-topic',
+      answer: 'ACID properties govern database reliability: Atomicity (the transaction completes entirely or not at all), Consistency (the database transitions from one valid state to another), Isolation (concurrent transactions execute independently), and Durability (committed data survives system crashes).',
+      actions: [{ label: 'Open Syllabus', to: '/syllabus' }],
+    };
+  }
+  if (/dfa|nfa|finite automat/i.test(q)) {
+    return {
+      intent: 'academic-topic',
+      answer: 'In Theory of Computation, a Deterministic Finite Automaton (DFA) contains exactly one deterministic transition per state and input symbol without epsilon transitions. A Non-deterministic Finite Automaton (NFA) allows zero, one, or multiple transitions or epsilon moves. By subset construction, every NFA can be converted to an equivalent DFA, and both accept regular languages.',
+      actions: [{ label: 'Open Syllabus', to: '/syllabus' }],
+    };
+  }
+  if (/pumping lemma/i.test(q)) {
+    return {
+      intent: 'academic-topic',
+      answer: 'The Pumping Lemma for Regular Languages states that every regular language L has a pumping length p such that any string s in L with length ≥ p can be decomposed into s = xyz where |y| > 0, |xy| ≤ p, and xy^i z is in L for all i ≥ 0. It is employed by contradiction to demonstrate that a language is non-regular.',
+      actions: [{ label: 'Open Syllabus', to: '/syllabus' }],
+    };
+  }
+  if (/deadlock|banker.*algorithm/i.test(q)) {
+    return {
+      intent: 'academic-topic',
+      answer: 'In Operating Systems, deadlock is a situation where processes are permanently blocked because each holds resources needed by others. The four Coffman conditions are Mutual Exclusion, Hold & Wait, No Preemption, and Circular Wait. The Banker’s Algorithm performs safe-state analysis before allocating resources to prevent deadlocks.',
+      actions: [{ label: 'Open Syllabus', to: '/syllabus' }],
+    };
+  }
+  if (/osi model|tcp.*ip/i.test(q)) {
+    return {
+      intent: 'academic-topic',
+      answer: 'The OSI Reference Model defines 7 layers: Physical, Data Link, Network, Transport, Session, Presentation, and Application. The real-world TCP/IP suite condenses these into 4 functional layers: Network Interface, Internet (IP), Transport (TCP/UDP), and Application (HTTP, DNS, TLS).',
+      actions: [{ label: 'Open Syllabus', to: '/syllabus' }],
+    };
+  }
+  if (/study tip|how to study|how should i study|exam prep|prepare for exam|revision tip/i.test(q)) {
+    return {
+      intent: 'study-recommendation',
+      answer: 'Top academic study tips for CSE students: 1) Tackle high-yield syllabus topics and units first; 2) Practice active recall and spaced repetition using flashcards or concise summary notes; 3) Review previous VTU/DSCE exam question patterns; 4) Check the Acadova Study Planner daily to complete scheduled sessions before your exams.',
+      actions: [{ label: 'Open Study Planner', to: '/study-planner' }, { label: 'View Exams', to: '/exams' }],
+    };
+  }
+  return null;
 }
 
 module.exports = { askAcademicQuestion };

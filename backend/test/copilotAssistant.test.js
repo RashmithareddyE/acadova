@@ -9,10 +9,25 @@ const Attendance = require('../models/Attendance');
 const User = require('../models/User');
 const OrganizerTask = require('../models/OrganizerTask');
 const { StudySession } = require('../models/StudyPlanner');
+const Note = require('../models/Note');
 
 const testUserId = new mongoose.Types.ObjectId();
 const mathId = new mongoose.Types.ObjectId();
 const dbmsId = new mongoose.Types.ObjectId();
+
+// Default mocks to prevent database buffer timeouts during isolated unit tests
+function resetMocks() {
+  Subject.find = () => ({ sort: () => ({ lean: async () => [{ _id: mathId, name: 'Mathematics', code: 'MATH101' }] }) });
+  TimetableEntry.find = () => ({ populate: () => ({ sort: () => ({ lean: async () => [] }) }) });
+  Attendance.find = () => ({ populate: () => ({ sort: () => ({ lean: async () => [] }) }) });
+  Exam.find = () => ({ populate: () => ({ sort: () => ({ lean: async () => [] }) }) });
+  SyllabusTopic.find = () => ({ populate: () => ({ sort: () => ({ lean: async () => [] }) }) });
+  StudySession.find = () => ({ populate: () => ({ populate: () => ({ populate: () => ({ sort: () => ({ lean: async () => [] }) }) }) }) });
+  OrganizerTask.find = () => ({ sort: () => ({ lean: async () => [] }) });
+  Note.find = () => ({ populate: () => ({ sort: () => ({ lean: async () => [] }) }) });
+  User.findById = () => ({ select: () => ({ lean: async () => ({ attendanceTarget: 75 }) }) });
+}
+resetMocks();
 
 test('applicationDate utilities handle dates and weekdays correctly', () => {
   const dateStr = applicationDateString();
@@ -30,6 +45,7 @@ test('applicationDate utilities handle dates and weekdays correctly', () => {
 });
 
 test('copilot routes timetable queries properly and not to attendance', async (t) => {
+  resetMocks();
   const origFind = TimetableEntry.find;
   t.after(() => { TimetableEntry.find = origFind; });
 
@@ -70,6 +86,7 @@ test('copilot routes timetable queries properly and not to attendance', async (t
 });
 
 test('copilot exam queries never return NaN days', async (t) => {
+  resetMocks();
   const origExamFind = Exam.find;
   t.after(() => { Exam.find = origExamFind; });
 
@@ -99,6 +116,7 @@ test('copilot exam queries never return NaN days', async (t) => {
 });
 
 test('copilot study session end times are computed and never undefined', async (t) => {
+  resetMocks();
   const origStudyFind = StudySession.find;
   t.after(() => { StudySession.find = origStudyFind; });
 
@@ -138,12 +156,14 @@ test('copilot study session end times are computed and never undefined', async (
 });
 
 test('copilot routes notes queries', async () => {
+  resetMocks();
   const res = await askAcademicQuestion({ userId: testUserId, question: 'Where can I find my personal notes?' });
   assert.equal(res.intent, 'notes');
-  assert.match(res.answer, /Organizer/);
+  assert.match(res.answer, /notes/i);
 });
 
 test('copilot routes attendance calculation questions', async () => {
+  resetMocks();
   Subject.find = () => ({ sort: () => ({ lean: async () => [{ _id: mathId, name: 'Mathematics', code: 'MATH101' }] }) });
   TimetableEntry.find = () => ({ populate: () => ({ sort: () => ({ lean: async () => [] }) }) });
   Attendance.find = () => ({

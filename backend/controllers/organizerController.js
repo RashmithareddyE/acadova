@@ -20,7 +20,7 @@ function validDate(value) {
 function validateTask(body, { partial = false } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AppError(400, 'Task details must be an object.');
   const values = {};
-  const fields = ['title', 'description', 'category', 'dueDate', 'dueTime', 'priority', 'status'];
+  const fields = ['title', 'description', 'category', 'dueDate', 'dueTime', 'priority', 'status', 'subject'];
   for (const field of fields) if (body[field] !== undefined) values[field] = body[field];
 
   if (!partial || values.title !== undefined) {
@@ -42,6 +42,10 @@ function validateTask(body, { partial = false } = {}) {
     throw new AppError(400, 'Enter a valid due time or leave it blank.', { dueTime: 'Use 24-hour time, such as 14:30.' });
   }
   if (values.dueTime === undefined && !partial) values.dueTime = '';
+  if (values.subject !== undefined) {
+    if (values.subject === '' || values.subject === null) values.subject = null;
+    else validId(values.subject, 'subject');
+  }
   return values;
 }
 
@@ -59,9 +63,9 @@ exports.listTasks = asyncHandler(async (req, res) => {
   if (view === 'dashboard') {
     const pending = { user: req.user.id, status: 'pending' };
     const [today, overdue, upcoming] = await Promise.all([
-      OrganizerTask.find({ ...pending, dueDate: date }).sort({ dueTime: 1, createdAt: -1 }),
-      OrganizerTask.find({ ...pending, dueDate: { $lt: date } }).sort({ dueDate: 1, dueTime: 1 }),
-      OrganizerTask.find({ ...pending, dueDate: { $gt: date } }).sort({ dueDate: 1, dueTime: 1 }).limit(5),
+      OrganizerTask.find({ ...pending, dueDate: date }).populate('subject', 'name code').sort({ dueTime: 1, createdAt: -1 }),
+      OrganizerTask.find({ ...pending, dueDate: { $lt: date } }).populate('subject', 'name code').sort({ dueDate: 1, dueTime: 1 }),
+      OrganizerTask.find({ ...pending, dueDate: { $gt: date } }).populate('subject', 'name code').sort({ dueDate: 1, dueTime: 1 }).limit(5),
     ]);
     return res.json({ success: true, tasks: { today, overdue, upcoming } });
   }
@@ -85,13 +89,19 @@ exports.listTasks = asyncHandler(async (req, res) => {
     if (!PRIORITIES.includes(req.query.priority)) throw new AppError(400, 'Choose a valid task priority.');
     filter.priority = req.query.priority;
   }
-  const tasks = await OrganizerTask.find(filter).sort({ dueDate: 1, dueTime: 1, createdAt: -1 });
+  if (req.query.subject) {
+    filter.subject = validId(req.query.subject, 'subject');
+  }
+  const tasks = await OrganizerTask.find(filter)
+    .populate('subject', 'name code')
+    .sort({ dueDate: 1, dueTime: 1, createdAt: -1 });
   res.json({ success: true, tasks });
 });
 
 exports.createTask = asyncHandler(async (req, res) => {
   const values = validateTask(req.body);
   const task = await OrganizerTask.create({ ...values, user: req.user.id });
+  await task.populate('subject', 'name code');
   res.status(201).json({ success: true, task });
 });
 
@@ -103,7 +113,7 @@ exports.updateTask = asyncHandler(async (req, res) => {
     { _id: id, user: req.user.id },
     { $set: values },
     { new: true, runValidators: true }
-  );
+  ).populate('subject', 'name code');
   if (!task) throw new AppError(404, 'Task not found.');
   res.json({ success: true, task });
 });

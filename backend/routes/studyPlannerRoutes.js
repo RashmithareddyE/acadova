@@ -7,7 +7,7 @@ router.use(protect);
 router.route('/preferences').get(controller.getPreferences).put(controller.updatePreferences);
 router.get('/dashboard', controller.getDashboard);
 router.get('/overview', controller.getOverview);
-router.get('/sessions', controller.listSessions);
+router.route('/sessions').get(controller.listSessions).post(controller.createSession);
 router.post('/preview', controller.preview);
 router.post('/generate', controller.generate);
 router.route('/sessions/:id').put(controller.updateSession).delete(controller.deleteSession);

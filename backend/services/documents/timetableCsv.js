@@ -101,17 +101,18 @@ function validateTimetableRows(rows) {
     }
     next.issues = [...new Set(next.issues)];
 
-    const hasBlockingMissing = !cleanName
-      || isCorruptedOrGarbage(cleanName)
-      || !Number.isInteger(next.weekday)
-      || next.weekday < 0
-      || next.weekday > 6
-      || !validTime(next.startTime)
-      || !validTime(next.endTime)
-      || next.startTime >= next.endTime;
+    const hasSubject = Boolean(cleanName) && !isCorruptedOrGarbage(cleanName);
+    const hasWeekday = Number.isInteger(next.weekday) && next.weekday >= 0 && next.weekday <= 6;
+    const hasValidTime = validTime(next.startTime) && validTime(next.endTime) && next.startTime < next.endTime;
 
     if (row.status !== undefined) {
-      next.status = hasBlockingMissing ? 'invalid' : ((next.confidence != null && next.confidence < 55) || next.issues.length > 0 ? 'needs-review' : 'valid');
+      if (!hasSubject || !hasWeekday || (next.startTime && next.endTime && next.startTime >= next.endTime)) {
+        next.status = 'invalid';
+      } else if (!hasValidTime || (next.confidence != null && next.confidence < 55) || next.issues.length > 0) {
+        next.status = 'needs-review';
+      } else {
+        next.status = 'valid';
+      }
     }
 
     return next;

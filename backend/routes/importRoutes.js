@@ -1,6 +1,15 @@
 const express = require('express');
 const { protect } = require('../middleware/auth');
-const { previewTimetable, previewExams, previewSyllabus, previewCalendar } = require('../controllers/importController');
+const {
+  previewTimetable,
+  previewExams,
+  previewSyllabus,
+  previewCalendar,
+  getTimetableDraft,
+  saveTimetableDraft,
+  deleteTimetableDraft,
+  confirmTimetableImport,
+} = require('../controllers/importController');
 
 const router = express.Router();
 router.use(protect);
@@ -15,6 +24,11 @@ const rawDocument = express.raw({
 });
 
 router.post('/timetable/preview', rawDocument, previewTimetable);
+router.get('/timetable/draft', getTimetableDraft);
+router.post('/timetable/draft', saveTimetableDraft);
+router.delete('/timetable/draft', deleteTimetableDraft);
+router.post('/timetable/confirm', confirmTimetableImport);
+
 router.post('/exams/preview', rawDocument, previewExams);
 router.post('/syllabus/preview', rawDocument, previewSyllabus);
 router.post('/calendar/preview', rawDocument, previewCalendar);

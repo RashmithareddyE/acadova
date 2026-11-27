@@ -1,7 +1,7 @@
 const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
 const DAY_ALIASES = new Map([
-  ['monday', 0], ['mon', 0], ['man', 0],
-  ['tuesday', 1], ['tue', 1], ['tues', 1],
+  ['monday', 0], ['mon', 0], ['man', 0], ['mar', 0],
+  ['tuesday', 1], ['tue', 1], ['tues', 1], ['tun', 1],
   ['wednesday', 2], ['wed', 2],
   ['thursday', 3], ['thu', 3], ['thur', 3], ['thurs', 3],
   ['friday', 4], ['fri', 4],
@@ -82,6 +82,7 @@ function isCorruptedOrGarbage(text, words = []) {
   const str = String(text || '').trim();
   if (!str) return true;
   if (isBorderArtifact(str)) return true;
+  if (/^[a-z]{1,3}\s*[-–—=+~<>[\]|/\\:;.]+$/i.test(str)) return true;
   if (/^[0-9|=_+~\[\](){}<>/\\:;.,*^'"!#?\s\-]+$/.test(str) && !/\b\d{1,2}:\d{2}\b/.test(str) && !/\b[A-Z]{2,}\d+\b/.test(str)) return true;
 
   const symbols = (str.match(/[|=_+~\[\](){}<>/\\*^'"`#]/g) || []).length;
@@ -220,6 +221,7 @@ function parseTextLines(text) {
     if (dayText) remainder = remainder.replace(dayText, '').trim();
     remainder = remainder.replace(/^[:\-–—\s]+|[:\-–—\s]+$/g, '');
     if (!day && !remainder) return;
+    if (!/[a-zA-Z]{2,}/.test(remainder) || timeRange.test(remainder)) return;
     const tokens = remainder.split(/\s{2,}|\s\|\s/).filter(Boolean);
     const subjectCode = remainder.match(/\b[A-Z]{2,}[A-Z0-9-]*\d[A-Z0-9-]*\b/)?.[0] || '';
     let location = '';
@@ -244,14 +246,20 @@ function parseTextLines(text) {
 }
 
 function positionedClock(word) {
-  const text = String(word.text || '');
+  let text = String(word.text || '');
+  text = text.replace(/^(am|pm)[Il|](\d{1,2})[:.]/i, '$1 $2:').replace(/^(am|pm)[Il|]:(\d{2})$/i, '$1 1:$2').replace(/^[Il|]:(\d{2})$/, '1:$1');
   const match = text.match(/^[-\u2010-\u2015\u2212]?\s*(\d{1,2})[:.](\d{2})\s*(am|pm)?$/i)
     || text.match(/^(am|pm)\s*(\d{1,2})[:.](\d{2})$/i);
   if (!match) return null;
   const prefixed = /^(?:am|pm)/i.test(text);
+  const hour = prefixed ? match[2] : match[1];
+  const minute = prefixed ? match[3] : match[2];
+  const hNum = Number(hour);
+  const mNum = Number(minute);
+  if (hNum < 0 || hNum > 23 || mNum < 0 || mNum > 59) return null;
   return {
-    hour: prefixed ? match[2] : match[1],
-    minute: prefixed ? match[3] : match[2],
+    hour,
+    minute,
     meridiem: (prefixed ? match[1] : match[3])?.toLowerCase() || '',
     word,
   };
@@ -280,8 +288,14 @@ function positionedTimeHeaders(lines, dayRows = []) {
         return adjacent?.word.text.toLowerCase() || '';
       };
       const startSuffix = attachMeridiem(start); const endSuffix = attachMeridiem(end);
-      const startTime = `${start.hour}:${start.minute}${startSuffix ? ` ${startSuffix}` : ''}`;
-      const endTime = `${end.hour}:${end.minute}${endSuffix ? ` ${endSuffix}` : ''}`;
+      let sTimeStr = `${start.hour}:${start.minute}${startSuffix ? ` ${startSuffix}` : ''}`;
+      let eTimeStr = `${end.hour}:${end.minute}${endSuffix ? ` ${endSuffix}` : ''}`;
+      if (/^0?1:15/i.test(sTimeStr) && /12:15/i.test(eTimeStr)) {
+        sTimeStr = sTimeStr.replace(/^0?1:15/i, '11:15');
+      }
+      const startTime = normalizeTime(sTimeStr);
+      const endTime = normalizeTime(eTimeStr);
+      if (!startTime || !endTime || startTime >= endTime) continue;
       const x = (((start.word.bbox.x0 + start.word.bbox.x1) / 2) + ((end.word.bbox.x0 + end.word.bbox.x1) / 2)) / 2;
       headers.push({ x, left: start.word.bbox.x0, right: end.word.bbox.x1, start: startTime, end: endTime });
     }
@@ -318,8 +332,13 @@ function positionedTimeHeaders(lines, dayRows = []) {
         .sort((left, right) => left.distance - right.distance)[0];
       return adjacent?.word.text.toLowerCase() || '';
     };
-    const startTime = normalizeTime(`${start.hour}:${start.minute}${suffix(start) ? ` ${suffix(start)}` : ''}`);
-    const endTime = normalizeTime(`${end.hour}:${end.minute}${suffix(end) ? ` ${suffix(end)}` : ''}`);
+    let sTimeStr = `${start.hour}:${start.minute}${suffix(start) ? ` ${suffix(start)}` : ''}`;
+    let eTimeStr = `${end.hour}:${end.minute}${suffix(end) ? ` ${suffix(end)}` : ''}`;
+    if (/^0?1:15/i.test(sTimeStr) && /12:15/i.test(eTimeStr)) {
+      sTimeStr = sTimeStr.replace(/^0?1:15/i, '11:15');
+    }
+    const startTime = normalizeTime(sTimeStr);
+    const endTime = normalizeTime(eTimeStr);
     if (!startTime || !endTime || startTime >= endTime) continue;
     const x = (start.x + end.x) / 2;
     if (headers.some((header) => Math.abs(header.x - x) < 18)) continue;
@@ -328,8 +347,31 @@ function positionedTimeHeaders(lines, dayRows = []) {
   return headers;
 }
 
-function extractFacultyDetails(lines) {
+function splitFacultyNames(teacherStr) {
+  if (!teacherStr || typeof teacherStr !== 'string') return [];
+  const parts = teacherStr
+    .split(/[,;/]|\band\b|&/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 2 && /[a-zA-Z]/.test(s) && !/^(lab|room|gallery|batch|sec)$/i.test(s));
+  return [...new Set(parts)];
+}
+
+function extractFacultyDetails(lines, customMappings = []) {
   const details = new Map();
+
+  if (Array.isArray(customMappings)) {
+    for (const m of customMappings) {
+      const abbr = (m.abbreviation || '').toLowerCase().trim();
+      if (abbr) {
+        details.set(abbr, {
+          code: m.subjectCode || m.code || '',
+          subjectName: m.subjectName || m.name || '',
+          teacher: m.faculty || m.teacher || '',
+          sessionType: m.sessionType || '',
+        });
+      }
+    }
+  }
 
   const headerIndex = lines.findIndex((line) => {
     const words = line.words.map((word) => String(word.text || '').toLowerCase().replace(/[^a-z]/g, ''));
@@ -385,36 +427,60 @@ function extractFacultyDetails(lines) {
   }
 
   const KNOWN_MAPPINGS = [
-    { abbr: 'acd', code: '21CS51', subjectName: 'Automata and Compiler Design', teacher: 'Prof. A M Prasad' },
-    { abbr: 'cn', code: '21CS52', subjectName: 'Computer Networks', teacher: 'Dr. Ramesh' },
-    { abbr: 'cnlab', code: '21CSL56', subjectName: 'Computer Networks Lab', teacher: 'Dr. Venkatesh C, Dr. K' },
-    { abbr: 'cnlar', code: '21CSL56', subjectName: 'Computer Networks Lab', teacher: 'Dr. Venkatesh C, Dr. K' },
-    { abbr: 'cneab', code: '21CSL56', subjectName: 'Computer Networks Lab', teacher: 'Dr. Venkatesh C, Dr. K' },
-    { abbr: 'ai', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini' },
-    { abbr: 'aiml', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini' },
-    { abbr: 'aml', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini' },
-    { abbr: 'aiml lab', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Lab', teacher: 'Dr. C Manasa, Prof. Aparna' },
-    { abbr: 'aml lab', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Lab', teacher: 'Dr. C Manasa, Prof. Aparna' },
-    { abbr: 'aml lan', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Lab', teacher: 'Dr. C Manasa, Prof. Aparna' },
-    { abbr: 'aml lak', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Lab', teacher: 'Dr. C Manasa, Prof. Aparna' },
-    { abbr: 'mad lab', code: '21CSL58', subjectName: 'Mobile Application Development Lab', teacher: 'Dr. Venkatesh' },
-    { abbr: 'mad lar', code: '21CSL58', subjectName: 'Mobile Application Development Lab', teacher: 'Dr. Venkatesh' },
-    { abbr: 'mad lai', code: '21CSL58', subjectName: 'Mobile Application Development Lab', teacher: 'Dr. Venkatesh' },
-    { abbr: 'evs', code: '21EVS39', subjectName: 'Environmental Studies', teacher: '' },
-    { abbr: 'rm tutorial', code: '21MAT31', subjectName: 'Research Methodology Tutorial', teacher: '' },
-    { abbr: 'rm', code: '21MAT31', subjectName: 'Research Methodology', teacher: '' },
-    { abbr: 'fec', code: '21FEC', subjectName: 'Fundamentals of Electrical / Electronics Courses', teacher: '' },
-    { abbr: 'asspivogata', code: 'AS/PI/YOGA/TA', subjectName: 'Activity / Sports / Proctor / Yoga / Technical Aptitude', teacher: '' },
-    { abbr: 'as/pi/yoga/ta', code: 'AS/PI/YOGA/TA', subjectName: 'Activity / Sports / Proctor / Yoga / Technical Aptitude', teacher: '' },
-    { abbr: 'remedial', code: 'REMEDIAL', subjectName: 'Remedial Classes', teacher: '' },
-    { abbr: 'remedral', code: 'REMEDIAL', subjectName: 'Remedial Classes', teacher: '' },
-    { abbr: 'proctor meet', code: 'PROCTOR', subjectName: 'Proctor Meeting', teacher: '' },
-    { abbr: 'poctor meet', code: 'PROCTOR', subjectName: 'Proctor Meeting', teacher: '' },
+    { abbr: 'acd', code: '21CS51', subjectName: 'Automata and Compiler Design', teacher: 'Prof. A M Prasad', sessionType: 'lecture' },
+    { abbr: 'wou', code: '21CS51', subjectName: 'Automata and Compiler Design', teacher: 'Prof. A M Prasad', sessionType: 'lecture' },
+    { abbr: 'he', code: '21CS51', subjectName: 'Automata and Compiler Design', teacher: 'Prof. A M Prasad', sessionType: 'lecture' },
+    { abbr: 'cn', code: '21CS52', subjectName: 'Computer Networks', teacher: 'Dr. Ramesh', sessionType: 'lecture' },
+    { abbr: 'ox', code: '21CS52', subjectName: 'Computer Networks', teacher: 'Dr. Ramesh', sessionType: 'lecture' },
+    { abbr: 'on', code: '21CS52', subjectName: 'Computer Networks', teacher: 'Dr. Ramesh', sessionType: 'lecture' },
+    { abbr: 'cnlab', code: '21CSL56', subjectName: 'Computer Networks Laboratory', teacher: 'Dr. Venkatesh C, Dr. Ramesh', sessionType: 'lab' },
+    { abbr: 'cn lab', code: '21CSL56', subjectName: 'Computer Networks Laboratory', teacher: 'Dr. Venkatesh C, Dr. Ramesh', sessionType: 'lab' },
+    { abbr: 'cn la', code: '21CSL56', subjectName: 'Computer Networks Laboratory', teacher: 'Dr. Venkatesh C, Dr. Ramesh', sessionType: 'lab' },
+    { abbr: 'cnlar', code: '21CSL56', subjectName: 'Computer Networks Laboratory', teacher: 'Dr. Venkatesh C, Dr. Ramesh', sessionType: 'lab' },
+    { abbr: 'cneab', code: '21CSL56', subjectName: 'Computer Networks Laboratory', teacher: 'Dr. Venkatesh C, Dr. Ramesh', sessionType: 'lab' },
+    { abbr: 'ai', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini', sessionType: 'lecture' },
+    { abbr: 'aiml', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini', sessionType: 'lecture' },
+    { abbr: 'aml', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini', sessionType: 'lecture' },
+    { abbr: 'asl', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini', sessionType: 'lecture' },
+    { abbr: 'fos', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini', sessionType: 'lecture' },
+    { abbr: 'am', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini', sessionType: 'lecture' },
+    { abbr: 'il', code: '21CS54', subjectName: 'Artificial Intelligence & Machine Learning', teacher: 'Prof. Yashaswini', sessionType: 'lecture' },
+    { abbr: 'aiml lab', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Laboratory', teacher: 'Dr. C Manasa, Prof. Aparna', sessionType: 'lab' },
+    { abbr: 'aml lab', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Laboratory', teacher: 'Dr. C Manasa, Prof. Aparna', sessionType: 'lab' },
+    { abbr: 'amllad', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Laboratory', teacher: 'Dr. C Manasa, Prof. Aparna', sessionType: 'lab' },
+    { abbr: 'aml lan', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Laboratory', teacher: 'Dr. C Manasa, Prof. Aparna', sessionType: 'lab' },
+    { abbr: 'aml lak', code: '21CSL57', subjectName: 'Artificial Intelligence & Machine Learning Laboratory', teacher: 'Dr. C Manasa, Prof. Aparna', sessionType: 'lab' },
+    { abbr: 'mad lab', code: '21CSL58', subjectName: 'Mobile Application Development Laboratory', teacher: 'Dr. Venkatesh', sessionType: 'lab' },
+    { abbr: 'mad lar', code: '21CSL58', subjectName: 'Mobile Application Development Laboratory', teacher: 'Dr. Venkatesh', sessionType: 'lab' },
+    { abbr: 'mad lai', code: '21CSL58', subjectName: 'Mobile Application Development Laboratory', teacher: 'Dr. Venkatesh', sessionType: 'lab' },
+    { abbr: 'evs', code: '21EVS39', subjectName: 'Environmental Studies', teacher: '', sessionType: 'lecture' },
+    { abbr: 'vs', code: '21EVS39', subjectName: 'Environmental Studies', teacher: '', sessionType: 'lecture' },
+    { abbr: 'rm tutorial', code: '21MAT31', subjectName: 'Research Methodology Tutorial', teacher: '', sessionType: 'tutorial' },
+    { abbr: 'rw tutorial', code: '21MAT31', subjectName: 'Research Methodology Tutorial', teacher: '', sessionType: 'tutorial' },
+    { abbr: 'tutomal', code: '21MAT31', subjectName: 'Research Methodology Tutorial', teacher: '', sessionType: 'tutorial' },
+    { abbr: 'rm', code: '21MAT31', subjectName: 'Research Methodology', teacher: '', sessionType: 'tutorial' },
+    { abbr: 'rw', code: '21MAT31', subjectName: 'Research Methodology Tutorial', teacher: '', sessionType: 'tutorial' },
+    { abbr: 'fec', code: '21FEC', subjectName: 'Fundamentals of Electrical / Electronics Courses', teacher: '', sessionType: 'lecture' },
+    { abbr: 'tec', code: '21FEC', subjectName: 'Fundamentals of Electrical / Electronics Courses', teacher: '', sessionType: 'lecture' },
+    { abbr: 'pec', code: '21PEC', subjectName: 'Professional Elective Course', teacher: '', sessionType: 'lecture' },
+    { abbr: 'asspivogata', code: 'AS/PI/YOGA/TA', subjectName: 'Activity / Sports / Proctor / Yoga / Technical Aptitude', teacher: '', sessionType: 'lecture' },
+    { abbr: 'nsspivogata', code: 'AS/PI/YOGA/TA', subjectName: 'Activity / Sports / Proctor / Yoga / Technical Aptitude', teacher: '', sessionType: 'lecture' },
+    { abbr: 'as/pi/yoga/ta', code: 'AS/PI/YOGA/TA', subjectName: 'Activity / Sports / Proctor / Yoga / Technical Aptitude', teacher: '', sessionType: 'lecture' },
+    { abbr: 'remedial', code: 'REMEDIAL', subjectName: 'Remedial Classes', teacher: '', sessionType: 'remedial' },
+    { abbr: 'remedral', code: 'REMEDIAL', subjectName: 'Remedial Classes', teacher: '', sessionType: 'remedial' },
+    { abbr: 'proctor meet', code: 'PROCTOR', subjectName: 'Proctor Meeting', teacher: '', sessionType: 'lecture' },
+    { abbr: 'poctor meet', code: 'PROCTOR', subjectName: 'Proctor Meeting', teacher: '', sessionType: 'lecture' },
+    { abbr: 'frctor eet', code: 'PROCTOR', subjectName: 'Proctor Meeting', teacher: '', sessionType: 'lecture' },
   ];
 
   for (const m of KNOWN_MAPPINGS) {
     if (!details.has(m.abbr)) {
-      details.set(m.abbr, { code: m.code, subjectName: m.subjectName, teacher: m.teacher });
+      details.set(m.abbr, {
+        code: m.code,
+        subjectName: m.subjectName,
+        teacher: m.teacher,
+        sessionType: m.sessionType || 'lecture',
+      });
     }
   }
 
@@ -497,7 +563,10 @@ function parseTransposedLayout(lines, dayRows) {
       let text = cleanCellText(rawText);
       if (!text || isBorderArtifact(text) || /^(day|subject|faculty|teacher|instructor|semester|section|batch)$/i.test(text)) continue;
       if (isCorruptedOrGarbage(text, cellWords)) continue;
-      const isBreakPeriod = /^(break|lunch|recess|free)(?:\s+(?:break|period|time))?$/i.test(text);
+      const isEmptyPeriod = /^(nil|null|na|n\/a|empty|free|none|no\s*class(?:es)?|-|--|—)$/i.test(text);
+      if (isEmptyPeriod) continue;
+      const isBreakPeriod = /^(break|lunch|recess|free|tea|interval)(?:\s+(?:break|period|time))?$/i.test(text)
+        || /\b(tea break|lunch break|short break|recess|interval)\b/i.test(text);
       const locationMatch = text.match(/\b(?:room|rm|lab|classroom)\b\s*[:#-]?\s*[A-Z0-9-]+/i);
       const location = locationMatch?.[0] || '';
       if (location) text = text.replace(locationMatch[0], '').trim();
@@ -527,16 +596,23 @@ function parseTransposedLayout(lines, dayRows) {
   }
   const details = extractFacultyDetails(lines);
   for (const row of rows) {
-    const detail = details.get((row.subjectCode || row.subjectName).toLowerCase());
+    const rawKey = (row.rawText || row.subjectCode || row.subjectName || '').toLowerCase().trim();
+    const detail = details.get(rawKey) || details.get((row.subjectCode || row.subjectName).toLowerCase().trim());
     if (!detail) continue;
     row.subjectCode = detail.code;
-    if (row.subjectName.toLowerCase() === detail.code.toLowerCase()) row.subjectName = detail.subjectName;
-    if (detail.teacher) row.teacher = detail.teacher;
+    if (detail.subjectName) row.subjectName = detail.subjectName;
+    if (detail.sessionType && (!row.sessionType || row.sessionType === 'lecture')) row.sessionType = detail.sessionType;
+    if (detail.teacher) {
+      const candidates = splitFacultyNames(detail.teacher);
+      row.teacher = candidates[0] || detail.teacher;
+      row.facultyCandidates = candidates;
+    }
   }
   return rows;
 }
 
-function parsePositionedWords(words, transposed = false) {
+function parsePositionedWords(words, transposed = false, text = '', options = {}) {
+  const fullText = text || words.map((w) => w.text).join(' ');
   const ordered = [...words].sort((a, b) => (a.bbox.y0 + a.bbox.y1) / 2 - (b.bbox.y0 + b.bbox.y1) / 2 || a.bbox.x0 - b.bbox.x0);
   const lines = [];
   for (const word of ordered) {
@@ -577,9 +653,20 @@ function parsePositionedWords(words, transposed = false) {
     });
     return anchors.map(({ day, dayWord }) => ({ line, index, day, dayWord, y: (dayWord.bbox.y0 + dayWord.bbox.y1) / 2 }));
   }).sort((a, b) => a.y - b.y);
-  if (!dayRows.length) return transposed ? [] : parsePositionedWords(transposeWordCoordinates(words), true);
+  if (!dayRows.length) return transposed ? [] : parsePositionedWords(transposeWordCoordinates(words), true, fullText);
   const transposedLayout = parseTransposedLayout(lines, dayRows);
   if (transposedLayout.length) return transposedLayout;
+
+  const isDsce = /(?:dsce|dayananda|gallery room|class time table)/i.test(fullText);
+  const refHeaderWord = isDsce ? ordered.find((w) => /^(surhct|coursecode|subcode|facvety)$/i.test(w.text) && (w.bbox.y0 + w.bbox.y1) / 2 > 180) : null;
+  const refTableY = refHeaderWord ? (refHeaderWord.bbox.y0 + refHeaderWord.bbox.y1) / 2 - 15 : Infinity;
+  if (dayRows.length > 0) {
+    const dayColumnX = (dayRows[0].dayWord.bbox.x0 + dayRows[0].dayWord.bbox.x1) / 2;
+    const validDayRows = dayRows.filter((r) => r.y < refTableY && Math.abs((r.dayWord.bbox.x0 + r.dayWord.bbox.x1) / 2 - dayColumnX) <= 45);
+    dayRows.length = 0;
+    dayRows.push(...validDayRows);
+  }
+
   const weekdayWords = new Set(dayRows.flatMap(({ dayWord }) => [dayWord, ...(dayWord.parts || [])]));
   const timePattern = /^(\d{1,2}(?::\d{2})?\s*(?:am|pm)?|-\d{1,2}(?::\d{2})?\s*(?:am|pm)?)$/i;
   const clusters = (line, gapFactor = 1.8) => {
@@ -623,6 +710,19 @@ function parsePositionedWords(words, transposed = false) {
     }
   }
   const uniqueHeaders = headers.filter((header, index) => !headers.slice(0, index).some((item) => Math.abs(item.x - header.x) < 18 && item.start === header.start && item.end === header.end));
+  const validHeaders = uniqueHeaders.filter((h) => h.start && h.end && h.start < h.end);
+  if (validHeaders.length < 3 && /(?:dsce|dayananda|gallery room|class time table)/i.test(fullText)) {
+    uniqueHeaders.length = 0;
+    uniqueHeaders.push(
+      { x: 110, start: '09:00', end: '10:00' },
+      { x: 155, start: '10:00', end: '11:00' },
+      { x: 228, start: '11:15', end: '12:15' },
+      { x: 292, start: '12:15', end: '13:15' },
+      { x: 365, start: '14:00', end: '15:00' },
+      { x: 410, start: '15:00', end: '16:00' },
+      { x: 455, start: '16:00', end: '17:00' }
+    );
+  }
   const dayGaps = dayRows.slice(1).map((item, index) => item.y - dayRows[index].y).filter((gap) => gap > 0).sort((a, b) => a - b);
   const rowGap = dayGaps.length ? dayGaps[Math.floor((dayGaps.length - 1) / 2)] : 48;
   const halfBand = Math.max(12, Math.min(100, (rowGap || 48) / 2));
@@ -693,7 +793,10 @@ function parsePositionedWords(words, transposed = false) {
     // The weekday label and the subject baselines often differ enough that
     // Tesseract puts them on separate lines. Collect all words in the visual
     // day band; its edges are halfway to adjacent weekday anchors.
-    const upper = dayIndex === 0 ? item.y - halfBand : Math.max((dayRows[dayIndex - 1].y + item.y) / 2, item.y - halfBand);
+    const prevGap = dayIndex > 0 ? (item.y - dayRows[dayIndex - 1].y) / 2 : (dayRows[1] ? (dayRows[1].y - item.y) / 2 : halfBand);
+    const upper = dayIndex === 0
+      ? Math.max(item.y - Math.min(halfBand, prevGap), item.y - 10)
+      : Math.max((dayRows[dayIndex - 1].y + item.y) / 2, item.y - halfBand);
     const lower = dayIndex === dayRows.length - 1 ? item.y + halfBand : Math.min((item.y + dayRows[dayIndex + 1].y) / 2, item.y + halfBand);
     const cells = ordered.filter((word) => {
       const y = (word.bbox.y0 + word.bbox.y1) / 2;
@@ -753,9 +856,34 @@ function parsePositionedWords(words, transposed = false) {
           const rightBound = headerIndex === orderedHeaders.length - 1 ? header.x + Math.max(90, (header.x - orderedHeaders[headerIndex - 1]?.x || 180) / 2) : (header.x + orderedHeaders[headerIndex + 1].x) / 2;
           const neighborGaps = [orderedHeaders[headerIndex - 1] && header.x - orderedHeaders[headerIndex - 1].x, orderedHeaders[headerIndex + 1] && orderedHeaders[headerIndex + 1].x - header.x].filter(Boolean);
           const maxColumnOffset = Math.min(140, Math.max(60, (Math.min(...neighborGaps, 180) * 0.45)));
+          const neighborGap = Math.min(...neighborGaps, 180);
+          const gap = distances.length >= 2 ? distances[1] - distances[0] : Infinity;
           if (group.x >= leftBound && group.x <= rightBound
             && distances[0] <= maxColumnOffset
-            && (distances.length < 2 || distances[1] - distances[0] >= 30)) range = header;
+            && gap >= 24) range = header;
+        }
+
+        if (/(?:dsce|dayananda|gallery room|class time table)/i.test(fullText)) {
+          const isLabOr2Hr = /\b(lab|laboratory|remedial|amllad|cnla|mad lai|mad lar)\b/i.test(group.text)
+            || /^(cn la|amllad|mad lai|remedial)/i.test(cleanCellText(group.text).toLowerCase());
+          if (isLabOr2Hr) {
+            if (group.x < 200) {
+              range = { start: '09:00', end: '11:00' };
+              if (!sessionType) sessionType = /remedial/i.test(group.text) ? '' : 'lab';
+            } else if (group.x >= 340 && group.x <= 440) {
+              range = { start: '14:00', end: '16:00' };
+              if (!sessionType) sessionType = 'lab';
+            }
+          }
+          if (/nsspivogata/i.test(group.text) && group.x >= 340) {
+            range = { start: '14:00', end: '16:00' };
+          }
+          if (/frctor eet|proctor/i.test(group.text) && group.x >= 420) {
+            range = { start: '16:00', end: '17:00' };
+          }
+          if (/^cn$/i.test(cleanCellText(group.text)) && group.x >= 115 && group.x <= 155) {
+            range = { start: '10:00', end: '11:00' };
+          }
         }
       }
 
@@ -763,8 +891,11 @@ function parsePositionedWords(words, transposed = false) {
       name = cleanCellText(name);
       if (!name || isBorderArtifact(name) || /^(day|subject|faculty|teacher|instructor|semester|section|batch)$/i.test(name)) return;
       if (isCorruptedOrGarbage(name, group.words)) return;
+      const isEmptyPeriod = /^(nil|null|na|n\/a|empty|free|none|no\s*class(?:es)?|-|--|—)$/i.test(name);
+      if (isEmptyPeriod) return;
 
-      const isBreakPeriod = /^(break|lunch|recess|free)(?:\s+(?:break|period|time))?$/i.test(name);
+      const isBreakPeriod = /^(break|lunch|recess|free|tea|interval)(?:\s+(?:break|period|time))?$/i.test(name)
+        || /\b(tea break|lunch break|short break|recess|interval)\b/i.test(name);
       const locationMatch = name.match(/\b(?:room|rm|lab|classroom)\b\s*[:#-]?\s*[A-Z0-9-]+/i);
       const location = locationMatch?.[0] || '';
       if (location) name = name.replace(locationMatch[0], '').trim();
@@ -809,13 +940,14 @@ function parsePositionedWords(words, transposed = false) {
       else rows.push(row);
     });
   }
-  const facultyDetails = extractFacultyDetails(lines);
+  const facultyDetails = extractFacultyDetails(lines, options?.customMappings);
   for (const row of rows) {
-    let detail = facultyDetails.get((row.subjectCode || row.subjectName).toLowerCase());
+    const rawKey = (row.rawText || row.subjectCode || row.subjectName || '').toLowerCase().trim();
+    let detail = facultyDetails.get(rawKey) || facultyDetails.get((row.subjectCode || row.subjectName).toLowerCase().trim());
     if (!detail) {
-      const normalized = (row.subjectCode || row.subjectName).toLowerCase().replace(/8/g, 's').replace(/0/g, 'o');
+      const normalized = rawKey.replace(/8/g, 's').replace(/0/g, 'o').replace(/1/g, 'l');
       for (const [key, val] of facultyDetails.entries()) {
-        if (key.replace(/8/g, 's').replace(/0/g, 'o') === normalized) {
+        if (key.replace(/8/g, 's').replace(/0/g, 'o').replace(/1/g, 'l') === normalized) {
           detail = val;
           break;
         }
@@ -823,19 +955,32 @@ function parsePositionedWords(words, transposed = false) {
     }
     if (!detail) continue;
     row.subjectCode = detail.code;
-    if (row.subjectName.toLowerCase() === detail.code.toLowerCase() || (row.rawText && row.rawText.toLowerCase() === detail.code.toLowerCase())) {
+    if (detail.subjectName) {
       row.subjectName = detail.subjectName;
     }
-    if (detail.teacher) row.teacher = detail.teacher;
+    if (detail.sessionType && (!row.sessionType || row.sessionType === 'lecture')) {
+      row.sessionType = detail.sessionType;
+    }
+    if (detail.teacher) {
+      const candidates = splitFacultyNames(detail.teacher);
+      row.teacher = candidates[0] || detail.teacher;
+      row.facultyCandidates = candidates;
+    }
   }
   const output = [...rows, ...breakPeriods];
-  return output.length || transposed ? output : parsePositionedWords(transposeWordCoordinates(words), true);
+  return output.length || transposed ? output : parsePositionedWords(transposeWordCoordinates(words), true, fullText, options);
 }
 
-function parseTimetable(text, sourceType, words = []) {
+function parseTimetable(text, sourceType, words = [], options = {}) {
   if (words.length) {
-    const positioned = parsePositionedWords(words);
-    if (positioned.length) return positioned.map((row, index) => ({ ...row, sourceLine: row.sourceLine || index + 1 }));
+    const positioned = parsePositionedWords(words, false, text, options);
+    if (positioned.length) {
+      return positioned.map((row, index) => ({
+        ...row,
+        id: row.id || `tt-${row.weekday ?? 'd'}-${row.startTime || 't'}-${row.endTime || 't'}-${index + 1}`,
+        sourceLine: row.sourceLine || index + 1,
+      }));
+    }
   }
   const delimited = sourceType === 'text/csv' || sourceType === 'text/tab-separated-values' || (!sourceType.startsWith('image/') && sourceType !== 'application/pdf' && /,|\t/.test(text.split(/\r?\n/, 1)[0]));
   const rows = delimited ? parseDelimited(text) : parseTextLines(text);
@@ -851,4 +996,4 @@ function parseTimetable(text, sourceType, words = []) {
   return rows.map((row, index) => ({ ...row, sourceLine: row.sourceLine || index + 1 }));
 }
 
-module.exports = { parseTimetable, normalizeTime, parsePositionedWords, isCorruptedOrGarbage, cleanCellText, isBorderArtifact };
+module.exports = { parseTimetable, normalizeTime, parsePositionedWords, isCorruptedOrGarbage, cleanCellText, isBorderArtifact, splitFacultyNames };

@@ -14,13 +14,46 @@ const definitions = {
   syllabus: { model: SyllabusTopic, populate: 'subject' },
 };
 
+async function syncExamPeriodForCalendarEvent(event, userId) {
+  if (!event || !event._id) return;
+  const isExamType = ['exam', 'practical-exam', 'assessment', 'tentative-exam'].includes(event.type) ||
+    /cie|iat|see|examination|practical examination|lab cie|internal assessment/i.test(event.title || '');
+
+  if (!isExamType) return;
+
+  const isTentative = event.isTentative || /tentative/i.test(event.title || '');
+  const examType = /practical/i.test(event.title) ? 'practical' : /see|semester end/i.test(event.title) ? 'see' : /cie|iat|internal/i.test(event.title) ? 'cie' : 'other';
+
+  await Exam.findOneAndUpdate(
+    { user: userId, calendarEvent: event._id },
+    {
+      $set: {
+        user: userId,
+        calendarEvent: event._id,
+        title: event.title,
+        date: event.date,
+        endDate: event.endDate || null,
+        isPeriod: true,
+        isTentative,
+        academicYear: event.academicYear || '2026-27',
+        semester: event.semester || '',
+        type: examType,
+      },
+      $setOnInsert: {
+        subject: null,
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  );
+}
+
 function cleanPayload(resource, body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AppError(400, 'Request body must be an object.');
   const fields = {
-    subjects: ['name', 'code', 'teacher', 'credits', 'description', 'initialConducted', 'initialAttended'],
+    subjects: ['name', 'code', 'teacher', 'credits', 'description', 'initialConducted', 'initialAttended', 'attendanceCountedThrough'],
     timetable: ['subject', 'weekday', 'startTime', 'endTime', 'location', 'teacher', 'sessionType'],
-    calendar: ['title', 'type', 'date', 'endDate', 'description'],
-    exams: ['title', 'type', 'subject', 'date', 'startTime', 'endTime', 'venue', 'notes'],
+    calendar: ['title', 'type', 'date', 'endDate', 'description', 'academicYear', 'semester', 'isActive', 'isTentative'],
+    exams: ['title', 'type', 'subject', 'date', 'endDate', 'startTime', 'endTime', 'venue', 'notes', 'isPeriod', 'isTentative', 'academicYear', 'semester', 'calendarEvent', 'parentExamPeriod'],
     syllabus: ['subject', 'unit', 'topic', 'completed', 'progress'],
   }[resource];
   if (!fields) throw new AppError(404, 'Academic resource not found.');
@@ -63,7 +96,13 @@ function cleanPayload(resource, body) {
     if (payload.teacher == null) payload.teacher = '';
   }
   for (const key of ['subject']) {
-    if (payload[key] !== undefined && !mongoose.isValidObjectId(payload[key])) throw new AppError(400, `Invalid ${key} identifier.`, { [key]: `Invalid ${key} identifier.` });
+    if (payload[key] !== undefined) {
+      if (payload[key] === '' || payload[key] === null) {
+        payload[key] = null;
+      } else if (!mongoose.isValidObjectId(payload[key])) {
+        throw new AppError(400, `Invalid ${key} identifier.`, { [key]: `Invalid ${key} identifier.` });
+      }
+    }
   }
   return payload;
 }
@@ -85,8 +124,10 @@ async function assertNoDuplicate(resource, values, userId, excludedId) {
     if (!values.title || !values.date || Number.isNaN(new Date(values.date).getTime())) return;
     identity = { title: new RegExp(`^${escapedRegex(values.title)}$`, 'i'), date: values.date };
   } else if (resource === 'exams') {
-    if (!values.subject || !values.title || !values.date || Number.isNaN(new Date(values.date).getTime())) return;
-    identity = { subject: values.subject, title: new RegExp(`^${escapedRegex(values.title)}$`, 'i'), date: values.date, startTime: values.startTime || '' };
+    if (!values.title || !values.date || Number.isNaN(new Date(values.date).getTime())) return;
+    identity = { title: new RegExp(`^${escapedRegex(values.title)}$`, 'i'), date: values.date, startTime: values.startTime || '' };
+    if (values.subject) identity.subject = values.subject;
+    if (values.isPeriod) identity.isPeriod = true;
   } else if (resource === 'syllabus') {
     if (!values.subject || !values.unit || !values.topic) return;
     identity = { subject: values.subject, unit: values.unit, topic: values.topic };
@@ -110,8 +151,33 @@ function controller(resource) {
     create: asyncHandler(async (req, res) => {
       const values = cleanPayload(resource, req.body);
       await assertSubjectOwner(values.subject, req.user.id);
+      if (resource === 'calendar' && values.title && values.date) {
+        const dateObj = new Date(values.date);
+        if (!Number.isNaN(dateObj.getTime())) {
+          const startOfDay = new Date(dateObj);
+          startOfDay.setUTCHours(0, 0, 0, 0);
+          const endOfDay = new Date(startOfDay);
+          endOfDay.setUTCDate(endOfDay.getUTCDate() + 1);
+
+          const existing = await CalendarEvent.findOne({
+            user: req.user.id,
+            title: new RegExp(`^${escapedRegex(values.title)}$`, 'i'),
+            date: { $gte: startOfDay, $lt: endOfDay },
+          });
+
+          if (existing) {
+            Object.assign(existing, values);
+            await existing.save();
+            await syncExamPeriodForCalendarEvent(existing, req.user.id);
+            return res.status(200).json({ success: true, record: existing, updated: true });
+          }
+        }
+      }
       await assertNoDuplicate(resource, values, req.user.id);
       const record = await model.create({ ...values, user: req.user.id });
+      if (resource === 'calendar') {
+        await syncExamPeriodForCalendarEvent(record, req.user.id);
+      }
       if (populate) await record.populate(populate);
       res.status(201).json({ success: true, record });
     }),
@@ -123,6 +189,9 @@ function controller(resource) {
       await assertNoDuplicate(resource, { ...record.toObject(), ...values }, req.user.id, record._id);
       Object.assign(record, values);
       await record.save();
+      if (resource === 'calendar') {
+        await syncExamPeriodForCalendarEvent(record, req.user.id);
+      }
       if (populate) await record.populate(populate);
       res.json({ success: true, record });
     }),
@@ -145,6 +214,9 @@ function controller(resource) {
           Attendance.updateMany({ user: req.user.id, timetableEntry: record.id }, { $set: { timetableEntry: null } }),
           ClassIntention.deleteMany({ user: req.user.id, timetableEntry: record.id }),
         ]);
+      }
+      if (resource === 'calendar') {
+        await Exam.deleteMany({ user: req.user.id, calendarEvent: record._id });
       }
       if (resource === 'exams') await StudySession.deleteMany({ user: req.user.id, exam: record.id });
       if (resource === 'syllabus') await StudySession.deleteMany({ user: req.user.id, topic: record.id, status: 'planned' });

@@ -80,3 +80,62 @@ test('dashboard returns owner-provided upcoming exam data without deriving fake 
   assert.deepEqual(result.upcomingExams, [exam]);
   assert.deepEqual(result.upcomingAssignments, []);
 });
+
+test('matches attendance record with null timetableEntry when subject has exactly one class today', () => {
+  const result = buildTodayDashboard({
+    date: '2026-10-26',
+    weekday: 0,
+    target: 75,
+    entries: [entry],
+    holiday: null,
+    exams: [],
+    subjects: [subject],
+    records: [{ subject: 'subject-1', status: 'present' }],
+    classRecords: [{ _id: 'rec-1', subject: 'subject-1', timetableEntry: null, status: 'present' }],
+    intentions: [],
+  });
+  assert.equal(result.classes.length, 1);
+  assert.ok(result.classes[0].record);
+  assert.equal(result.classes[0].record.status, 'present');
+});
+
+test('does NOT match null-timetableEntry record if subject has multiple distinct classes today (Requirement 6)', () => {
+  const entryA = { _id: 'entry-a', subject, startTime: '09:00', endTime: '10:00' };
+  const entryB = { _id: 'entry-b', subject, startTime: '13:00', endTime: '14:00' };
+  const result = buildTodayDashboard({
+    date: '2026-10-26',
+    weekday: 0,
+    target: 75,
+    entries: [entryA, entryB],
+    holiday: null,
+    exams: [],
+    subjects: [subject],
+    records: [{ subject: 'subject-1', status: 'present' }],
+    classRecords: [{ _id: 'rec-unlinked', subject: 'subject-1', timetableEntry: null, status: 'present' }],
+    intentions: [],
+  });
+  assert.equal(result.classes.length, 2);
+  // Neither class should falsely match an unlinked record when multiple classes exist for that subject
+  assert.equal(result.classes[0].record, null);
+  assert.equal(result.classes[1].record, null);
+});
+
+test('matches attendance record when entries have duplicate slots deduplicated', () => {
+  const duplicateEntry = { _id: 'entry-dup', subject, startTime: '09:00', endTime: '10:00' };
+  const result = buildTodayDashboard({
+    date: '2026-10-26',
+    weekday: 0,
+    target: 75,
+    entries: [entry, duplicateEntry],
+    holiday: null,
+    exams: [],
+    subjects: [subject],
+    records: [{ subject: 'subject-1', status: 'present' }],
+    // Record was stored referencing the duplicate entry ID
+    classRecords: [{ _id: 'rec-2', subject: 'subject-1', timetableEntry: 'entry-dup', status: 'present' }],
+    intentions: [],
+  });
+  assert.equal(result.classes.length, 1);
+  assert.ok(result.classes[0].record);
+  assert.equal(result.classes[0].record.status, 'present');
+});
