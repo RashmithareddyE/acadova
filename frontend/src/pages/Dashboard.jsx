@@ -4,21 +4,27 @@ import Brand from '../components/Brand';
 import { Spinner } from '../components/Loaders';
 import { useAuth } from '../context/AuthContext';
 import { OrganizerTaskCard, TaskComposer } from '../components/OrganizerTasks';
-import { attendanceApi, organizerApi, studyPlannerApi } from '../lib/api';
+import { academicApi, attendanceApi, organizerApi, studyPlannerApi } from '../lib/api';
 
 const NAV_ITEMS = [
   { label: 'Subjects', to: '/subjects' }, { label: 'Timetable', to: '/timetable' },
   { label: 'Calendar', to: '/calendar' }, { label: 'Exams', to: '/exams' },
   { label: 'Syllabus', to: '/syllabus' }, { label: 'Attendance', to: '/attendance' },
   { label: 'Study Planner', to: '/study-planner' }, { label: 'Organizer', to: '/organizer' },
-  { label: 'Copilot', to: '/copilot' },
+  { label: 'Notes', to: '/notes' }, { label: 'Copilot', to: '/copilot' },
 ];
 const idOf = (value) => value?._id || value?.id || value;
 const todayString = () => {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const map = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${map.year}-${map.month}-${map.day}`;
 };
-const todayDate = () => new Date(`${todayString()}T00:00:00`);
+const todayDate = () => new Date(`${todayString()}T12:00:00+05:30`);
 const statusNames = { present: 'Present', absent: 'Absent', cancelled: 'Cancelled' };
 
 function greeting() {
@@ -33,6 +39,17 @@ function attendanceLabel(attendance) {
   if (attendance.level === 'below-target') return `Below target · ${attendance.percentage.toFixed(1)}%`;
   if (attendance.level === 'near-target') return `Near target · ${attendance.percentage.toFixed(1)}%`;
   return `On track · ${attendance.percentage.toFixed(1)}%`;
+}
+
+function getExamCountdown(dateStr) {
+  if (!dateStr) return '';
+  const now = todayString();
+  const dStr = dateStr.slice(0, 10);
+  if (dStr === now) return '⚡ Today!';
+  const diffDays = Math.ceil((new Date(`${dStr}T00:00:00Z`) - new Date(`${now}T00:00:00Z`)) / 86400000);
+  if (diffDays === 1) return '🔥 Tomorrow!';
+  if (diffDays > 1) return `⏳ In ${diffDays} days`;
+  return '✓ Completed';
 }
 
 export default function Dashboard() {
@@ -53,6 +70,9 @@ export default function Dashboard() {
   const [studyLoading, setStudyLoading] = useState(true);
   const [studyError, setStudyError] = useState('');
   const [studySaving, setStudySaving] = useState('');
+  const [dashboardSubjects, setDashboardSubjects] = useState([]);
+  const [syllabusSummary, setSyllabusSummary] = useState({ total: 0, completed: 0, percentage: 0, subjects: [] });
+  const [syllabusLoading, setSyllabusLoading] = useState(true);
   const firstName = user.name.split(' ')[0];
   const date = todayString();
   const labelDate = todayDate();
@@ -94,9 +114,40 @@ export default function Dashboard() {
     }
   }, []);
 
+  const loadSyllabus = useCallback(async () => {
+    setSyllabusLoading(true);
+    try {
+      const [subjectsRes, syllabusRes] = await Promise.all([
+        academicApi.list('subjects'),
+        academicApi.list('syllabus'),
+      ]);
+      const subjs = subjectsRes.records || [];
+      const topics = syllabusRes.records || [];
+      setDashboardSubjects(subjs);
+
+      const total = topics.length;
+      const completed = topics.filter((t) => t.completed || t.progress === 'completed').length;
+      const percentage = total ? Math.round((completed * 100) / total) : 0;
+
+      const perSubject = subjs.map((s) => {
+        const sTopics = topics.filter((t) => (t.subject?._id || t.subject) === (s._id || s.id));
+        const sDone = sTopics.filter((t) => t.completed || t.progress === 'completed').length;
+        const sPct = sTopics.length ? Math.round((sDone * 100) / sTopics.length) : 0;
+        return { subject: s, total: sTopics.length, completed: sDone, percentage: sPct };
+      });
+
+      setSyllabusSummary({ total, completed, percentage, subjects: perSubject });
+    } catch {
+      // silent
+    } finally {
+      setSyllabusLoading(false);
+    }
+  }, []);
+
   useEffect(() => { loadToday(); }, [loadToday]);
   useEffect(() => { loadOrganizerTasks(); }, [loadOrganizerTasks]);
   useEffect(() => { loadStudyDashboard(); }, [loadStudyDashboard]);
+  useEffect(() => { loadSyllabus(); }, [loadSyllabus]);
 
   async function handleLogout() {
     setLoggingOut(true);
@@ -122,17 +173,76 @@ export default function Dashboard() {
 
   async function confirmActual(item, status) {
     const key = idOf(item.timetableEntry);
+    const recordId = item.record?._id || item.record?.id;
     setSaving(key);
     setError('');
     setNotice('');
     try {
-      await attendanceApi.create({
-        subject: idOf(item.subject),
-        timetableEntry: key,
-        date,
-        status,
-      });
+      if (recordId) {
+        await attendanceApi.update(recordId, {
+          subject: idOf(item.subject),
+          timetableEntry: key,
+          date,
+          status,
+        });
+      } else {
+        await attendanceApi.create({
+          subject: idOf(item.subject),
+          timetableEntry: key,
+          date,
+          status,
+        });
+      }
       setNotice(`${statusNames[status]} attendance recorded for ${item.subject.name}.`);
+      await loadToday();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving('');
+    }
+  }
+
+  async function updateActual(item, newStatus) {
+    const key = idOf(item.timetableEntry);
+    const recordId = item.record?._id || item.record?.id;
+    setSaving(key);
+    setError('');
+    setNotice('');
+    try {
+      if (recordId) {
+        await attendanceApi.update(recordId, {
+          subject: idOf(item.subject),
+          timetableEntry: key,
+          date,
+          status: newStatus,
+        });
+      } else {
+        await attendanceApi.create({
+          subject: idOf(item.subject),
+          timetableEntry: key,
+          date,
+          status: newStatus,
+        });
+      }
+      setNotice(`Attendance updated to ${statusNames[newStatus]} for ${item.subject.name}.`);
+      await loadToday();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving('');
+    }
+  }
+
+  async function clearActual(item) {
+    const recordId = item.record?._id || item.record?.id;
+    if (!recordId) return;
+    const key = idOf(item.timetableEntry);
+    setSaving(key);
+    setError('');
+    setNotice('');
+    try {
+      await attendanceApi.remove(recordId);
+      setNotice(`Attendance record cleared for ${item.subject.name}.`);
       await loadToday();
     } catch (err) {
       setError(err.message);
@@ -190,16 +300,41 @@ export default function Dashboard() {
   const classes = [...(today?.classes || [])].sort((a, b) => a.timetableEntry.startTime.localeCompare(b.timetableEntry.startTime));
   const warnings = (today?.summaries || []).filter((item) => item.level === 'below-target' || item.level === 'near-target');
 
+  const totalAttended = (today?.summaries || []).reduce((acc, s) => acc + (s.attended || 0), 0);
+  const totalConducted = (today?.summaries || []).reduce((acc, s) => acc + (s.conducted || 0), 0);
+  const overallPct = totalConducted > 0 ? (totalAttended / totalConducted) * 100 : null;
+  const targetPct = (today?.summaries || [])[0]?.target || 75;
+
   return (
     <div className="dash today-dashboard">
       <header className="dash__bar">
         <div className="dash__bar-inner">
+          <button
+            type="button"
+            className="mobile-hamburger-btn"
+            onClick={() => window.dispatchEvent(new CustomEvent('acadova:open-drawer'))}
+            aria-label="Open navigation menu"
+          >
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
           <Brand />
           <nav className="dash__nav" aria-label="Main">
             <Link className="dash__link dash__link--active" to="/dashboard" aria-current="page">Dashboard</Link>
             {NAV_ITEMS.map((item) => <Link key={item.to} className="dash__link" to={item.to}>{item.label}</Link>)}
           </nav>
           <div className="dash__user">
+            <button
+              type="button"
+              className="mobile-profile-avatar-btn"
+              onClick={() => window.dispatchEvent(new CustomEvent('acadova:open-drawer'))}
+              aria-label="Open profile menu"
+            >
+              {(user.name || user.email || 'A').charAt(0).toUpperCase()}
+            </button>
             <span className="dash__email" title={user.email}>{user.email}</span>
             <button className="btn btn--ghost" onClick={handleLogout} disabled={loggingOut}>
               {loggingOut && <Spinner label="Logging out" />}
@@ -210,8 +345,287 @@ export default function Dashboard() {
       </header>
 
       <main className="dash__main">
-        <h1 className="dash__title">Today</h1>
-        <p className="dash__lead">{greeting()}, {firstName}. {labelDate.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}</p>
+        <div className="dash__mobile-greeting card">
+          <div className="dash__mobile-greeting-text">
+            <span className="dash__mobile-date-chip">
+              🗓️ {labelDate.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}
+            </span>
+            <h1 className="dash__title">{greeting()}, {firstName} 👋</h1>
+            <p className="dash__lead">Dayananda Sagar College of Engineering • CSE</p>
+          </div>
+        </div>
+
+        <div className="mobile-quick-actions" aria-label="Quick shortcuts">
+          <Link to="/timetable" className="mobile-quick-btn">
+            <span className="mobile-quick-btn__icon">📅</span>
+            <span>Timetable</span>
+          </Link>
+          <Link to="/attendance" className="mobile-quick-btn">
+            <span className="mobile-quick-btn__icon">📊</span>
+            <span>Attendance</span>
+          </Link>
+          <Link to="/organizer" className="mobile-quick-btn">
+            <span className="mobile-quick-btn__icon">✅</span>
+            <span>Tasks</span>
+          </Link>
+          <Link to="/copilot" className="mobile-quick-btn">
+            <span className="mobile-quick-btn__icon">🤖</span>
+            <span>Copilot</span>
+          </Link>
+        </div>
+
+        {/* Overall Attendance Card */}
+        <section className="dashboard-attendance-card card" aria-labelledby="overall-att-title">
+          <div className="dash-att__head">
+            <div>
+              <span className="dash-att__eyebrow">Academic Status</span>
+              <h2 id="overall-att-title" className="dash-att__title">Overall Attendance</h2>
+            </div>
+            <span className={`badge ${overallPct !== null ? (overallPct >= targetPct ? 'badge--valid' : 'badge--invalid') : 'badge--review'}`}>
+              {overallPct !== null ? (overallPct >= targetPct ? 'On Track' : 'Needs Attention') : 'No Data Yet'}
+            </span>
+          </div>
+
+          <div className="dash-att__body">
+            <div className="dash-att__pct-wrap">
+              <strong className="dash-att__percentage">
+                {overallPct !== null ? `${overallPct.toFixed(1)}%` : '—'}
+              </strong>
+              <small className="dash-att__target">Target: {targetPct}%</small>
+            </div>
+            <div className="dash-att__progress-bar" role="progressbar" aria-valuenow={overallPct || 0} aria-valuemin="0" aria-valuemax="100">
+              <div
+                className={`dash-att__progress-fill ${overallPct !== null && overallPct < targetPct ? 'dash-att__progress-fill--danger' : ''}`}
+                style={{ width: `${Math.min(overallPct || 0, 100)}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="dash-att__stats">
+            <div className="dash-att__stat">
+              <span>Attended</span>
+              <strong>{totalAttended}</strong>
+            </div>
+            <div className="dash-att__stat">
+              <span>Conducted</span>
+              <strong>{totalConducted}</strong>
+            </div>
+            <div className="dash-att__stat">
+              <span>Missed</span>
+              <strong>{Math.max(0, totalConducted - totalAttended)}</strong>
+            </div>
+          </div>
+
+          <div className="dash-att__footer">
+            <Link to="/attendance" className="dash-att__link">
+              View Detailed Attendance & Projections →
+            </Link>
+          </div>
+        </section>
+
+        {/* Smart Academic Insights Section */}
+        {today && (
+          <section className="dashboard-insights-card card" aria-labelledby="academic-insights-title">
+            <div className="dash-insights__head">
+              <div>
+                <span className="dash-insights__badge">⚡ Academic Intelligence</span>
+                <h2 id="academic-insights-title" className="dash-insights__title">Smart Academic Insights</h2>
+              </div>
+              <span className="dash-insights__subtitle">
+                Real-time briefing derived dynamically from your timetable, attendance, tasks & exams
+              </span>
+            </div>
+
+            <div className="dash-insights__grid">
+              {/* 1. Today's Academic Schedule */}
+              <div className="dash-insights__item dash-insights__item--safe">
+                <div className="dash-insights__item-head">
+                  <span className="dash-insights__icon" aria-hidden="true">📅</span>
+                  <span className="dash-insights__category">Schedule</span>
+                  <span className="dash-insights__status-tag dash-insights__status-tag--safe">
+                    {today.isHoliday ? 'Holiday' : `${classes.length} Class${classes.length === 1 ? '' : 'es'}`}
+                  </span>
+                </div>
+                <p className="dash-insights__text">
+                  {today.isHoliday ? (
+                    `College Holiday: ${today.holiday?.title || 'Campus closed'}. No regular classes scheduled.`
+                  ) : today.isSpecialWorkingDay ? (
+                    `Special Working Day: ${today.specialDayMessage || 'Modified timetable schedule active'}.`
+                  ) : classes.length > 0 ? (
+                    `${classes.length} session${classes.length === 1 ? '' : 's'} scheduled (${classes.filter((c) => c.record?.status).length} of ${classes.length} attendance recorded).`
+                  ) : (
+                    'No classes scheduled for today. Free day to catch up on assignments or study.'
+                  )}
+                </p>
+                <Link to="/timetable" className="dash-insights__action">View timetable →</Link>
+              </div>
+
+              {/* 2. Attendance Intelligence */}
+              {(() => {
+                const belowList = (today.summaries || []).filter((s) => s.percentage !== null && s.percentage < targetPct);
+                const nearList = (today.summaries || []).filter((s) => s.percentage !== null && s.percentage >= targetPct && s.percentage < targetPct + 5);
+                const safeMissList = (today.summaries || []).filter((s) => (s.additionalAbsencesAllowed || 0) > 0);
+
+                let level = 'safe';
+                let tag = 'On Track';
+                let text = `All subjects meet your ${targetPct}% target.`;
+
+                if (belowList.length > 0) {
+                  level = 'danger';
+                  tag = `${belowList.length} Below Target`;
+                  const s = belowList[0];
+                  text = `${s.subject.name} is at ${s.percentage.toFixed(1)}%. Attend ${s.classesToRecover} consecutive class${s.classesToRecover === 1 ? '' : 'es'} to recover to ${targetPct}%.`;
+                } else if (nearList.length > 0) {
+                  level = 'warning';
+                  tag = `${nearList.length} Near Target`;
+                  text = `${nearList[0].subject.name} is at ${nearList[0].percentage.toFixed(1)}% (near ${targetPct}%). Maintain regular attendance.`;
+                } else if (safeMissList.length > 0) {
+                  const s = safeMissList[0];
+                  text = `Strong attendance record. Safe buffer: up to ${s.additionalAbsencesAllowed} class${s.additionalAbsencesAllowed === 1 ? '' : 'es'} in ${s.subject.name}.`;
+                } else if (totalConducted === 0) {
+                  level = 'neutral';
+                  tag = 'No Records';
+                  text = 'No attendance recorded yet. Mark daily classes to unlock recovery calculations.';
+                }
+
+                return (
+                  <div className={`dash-insights__item dash-insights__item--${level}`}>
+                    <div className="dash-insights__item-head">
+                      <span className="dash-insights__icon" aria-hidden="true">📊</span>
+                      <span className="dash-insights__category">Attendance</span>
+                      <span className={`dash-insights__status-tag dash-insights__status-tag--${level}`}>{tag}</span>
+                    </div>
+                    <p className="dash-insights__text">{text}</p>
+                    <Link to="/attendance" className="dash-insights__action">Review attendance →</Link>
+                  </div>
+                );
+              })()}
+
+              {/* 3. Assignment Intelligence */}
+              {(() => {
+                const overdue = organizerTasks?.overdue || [];
+                const dueToday = organizerTasks?.today || [];
+                const upcoming = organizerTasks?.upcoming || [];
+
+                let level = 'safe';
+                let tag = 'Up to Date';
+                let text = 'All assignments and tasks are up to date.';
+
+                if (overdue.length > 0) {
+                  level = 'danger';
+                  tag = `${overdue.length} Overdue`;
+                  text = `⚠️ ${overdue.length} overdue task${overdue.length === 1 ? '' : 's'} require${overdue.length === 1 ? 's' : ''} your immediate attention.`;
+                } else if (dueToday.length > 0) {
+                  level = 'warning';
+                  tag = `${dueToday.length} Due Today`;
+                  text = `${dueToday[0].title}${dueToday.length > 1 ? ` and ${dueToday.length - 1} more` : ''} due today.`;
+                } else if (upcoming.length > 0) {
+                  level = 'safe';
+                  tag = `${upcoming.length} Upcoming`;
+                  text = `No overdue tasks. Next deadline: ${upcoming[0].title}${upcoming[0].dueDate ? ` on ${upcoming[0].dueDate}` : ''}.`;
+                } else if (organizerLoading) {
+                  level = 'neutral';
+                  tag = 'Loading';
+                  text = 'Checking pending assignments and coursework…';
+                }
+
+                return (
+                  <div className={`dash-insights__item dash-insights__item--${level}`}>
+                    <div className="dash-insights__item-head">
+                      <span className="dash-insights__icon" aria-hidden="true">📝</span>
+                      <span className="dash-insights__category">Assignments</span>
+                      <span className={`dash-insights__status-tag dash-insights__status-tag--${level}`}>{tag}</span>
+                    </div>
+                    <p className="dash-insights__text">{text}</p>
+                    <Link to="/organizer" className="dash-insights__action">Manage tasks →</Link>
+                  </div>
+                );
+              })()}
+
+              {/* 4. Examination Awareness */}
+              {(() => {
+                const nearestExam = today.upcomingExams?.[0] || studyDashboard?.nearestExam;
+                let level = 'neutral';
+                let tag = 'Schedule';
+                let text = 'No upcoming examinations recorded.';
+
+                if (nearestExam) {
+                  level = 'safe';
+                  tag = getExamCountdown(nearestExam.date);
+                  text = `${nearestExam.title}${nearestExam.subject?.name ? ` (${nearestExam.subject.name})` : ''} · ${new Date(nearestExam.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}${nearestExam.startTime ? ` at ${nearestExam.startTime}` : ''}.`;
+                }
+
+                return (
+                  <div className={`dash-insights__item dash-insights__item--${level}`}>
+                    <div className="dash-insights__item-head">
+                      <span className="dash-insights__icon" aria-hidden="true">🎯</span>
+                      <span className="dash-insights__category">Exams</span>
+                      <span className={`dash-insights__status-tag dash-insights__status-tag--${level}`}>{tag}</span>
+                    </div>
+                    <p className="dash-insights__text">{text}</p>
+                    <Link to="/exams" className="dash-insights__action">View exams →</Link>
+                  </div>
+                );
+              })()}
+
+              {/* 5. Syllabus Progress */}
+              {(() => {
+                let level = 'neutral';
+                let tag = `${syllabusSummary.percentage}%`;
+                let text = 'No syllabus topics tracked yet. Add topics to monitor curriculum pace.';
+
+                if (syllabusSummary.total > 0) {
+                  level = syllabusSummary.percentage >= 70 ? 'safe' : syllabusSummary.percentage >= 40 ? 'warning' : 'danger';
+                  text = `${syllabusSummary.completed} of ${syllabusSummary.total} topics completed across your subjects (${syllabusSummary.total - syllabusSummary.completed} topics remaining).`;
+                } else if (syllabusLoading) {
+                  text = 'Analyzing syllabus coverage…';
+                }
+
+                return (
+                  <div className={`dash-insights__item dash-insights__item--${level}`}>
+                    <div className="dash-insights__item-head">
+                      <span className="dash-insights__icon" aria-hidden="true">📚</span>
+                      <span className="dash-insights__category">Syllabus</span>
+                      <span className={`dash-insights__status-tag dash-insights__status-tag--${level}`}>{tag}</span>
+                    </div>
+                    <p className="dash-insights__text">{text}</p>
+                    <Link to="/syllabus" className="dash-insights__action">Track syllabus →</Link>
+                  </div>
+                );
+              })()}
+
+              {/* 6. Study Planning */}
+              {(() => {
+                const sessions = studyDashboard?.sessions || [];
+                const totalMins = sessions.reduce((acc, s) => acc + (s.durationMinutes || 0), 0);
+                let level = 'neutral';
+                let tag = sessions.length ? `${sessions.length} Session${sessions.length === 1 ? '' : 's'}` : 'Planner';
+                let text = studyDashboard?.hasAvailability
+                  ? 'No study sessions planned for today. Review your study planner to generate sessions.'
+                  : 'Configure study availability to generate automated exam preparation sessions.';
+
+                if (sessions.length > 0) {
+                  level = 'safe';
+                  text = `${sessions.length} study session${sessions.length === 1 ? '' : 's'} scheduled today (${totalMins} min total study time).`;
+                } else if (studyLoading) {
+                  text = 'Loading study schedule…';
+                }
+
+                return (
+                  <div className={`dash-insights__item dash-insights__item--${level}`}>
+                    <div className="dash-insights__item-head">
+                      <span className="dash-insights__icon" aria-hidden="true">⏱️</span>
+                      <span className="dash-insights__category">Study Plan</span>
+                      <span className={`dash-insights__status-tag dash-insights__status-tag--${level}`}>{tag}</span>
+                    </div>
+                    <p className="dash-insights__text">{text}</p>
+                    <Link to="/study-planner" className="dash-insights__action">Open study plan →</Link>
+                  </div>
+                );
+              })()}
+            </div>
+          </section>
+        )}
 
         {error && <div className="alert" role="alert">{error}<button type="button" className="btn btn--ghost" onClick={loadToday}>Retry</button></div>}
         {notice && <p className="success-message" role="status">{notice}</p>}
@@ -244,9 +658,21 @@ export default function Dashboard() {
           ) : (
             <section className="today-section" aria-labelledby="today-classes-title">
               <div className="today-section__heading">
-                <div><h2 id="today-classes-title">Today’s classes</h2><p>Plans are intentions only. Record actual attendance separately after class.</p></div>
+                <div>
+                  <h2 id="today-classes-title">Today’s classes</h2>
+                  <p>Plans are intentions only. Record actual attendance separately after class.</p>
+                </div>
                 <Link className="chip" to="/timetable">Edit timetable</Link>
               </div>
+              {today.isSpecialWorkingDay && (
+                <div className="special-working-banner card" style={{ marginBottom: '1rem', padding: '0.75rem 1rem', background: 'rgba(99, 102, 241, 0.08)', border: '1px solid rgba(99, 102, 241, 0.3)', borderRadius: '10px', display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  <span style={{ fontSize: '1.25rem' }}>⚡</span>
+                  <div>
+                    <strong style={{ display: 'block', fontSize: '0.9rem', color: 'var(--color-primary, #6366f1)' }}>Special Working Day Schedule</strong>
+                    <span style={{ fontSize: '0.82rem', opacity: 0.85 }}>{today.specialDayMessage || 'Classes are active following the special academic calendar schedule.'}</span>
+                  </div>
+                </div>
+              )}
               {classes.length ? <div className="today-class-list">{classes.map((item) => {
                 const entryId = idOf(item.timetableEntry);
                 const recordStatus = item.record?.status;
@@ -254,7 +680,15 @@ export default function Dashboard() {
                 const busy = saving === entryId;
                 const faculty = item.faculty || item.timetableEntry.teacher || item.subject.teacher || '';
                 return <article className="today-class card" key={entryId}>
-                  <div className="today-class__time"><strong>{item.timetableEntry.startTime}</strong><span>to {item.timetableEntry.endTime}</span></div>
+                  <div className="today-class__time">
+                    <strong>{item.timetableEntry.startTime}</strong>
+                    <span>to {item.timetableEntry.endTime}</span>
+                    {item.timetableEntry.sessionType && (
+                      <span className={`session-badge session-badge--${item.timetableEntry.sessionType.toLowerCase()}`}>
+                        {item.timetableEntry.sessionType}
+                      </span>
+                    )}
+                  </div>
                   <div className="today-class__details">
                     <h3>{item.subject.name}</h3>
                     <p>{item.subject.code}{item.timetableEntry.location ? ` · Room: ${item.timetableEntry.location}` : ''}{item.timetableEntry.sessionType ? ` · ${item.timetableEntry.sessionType}` : ''}</p>
@@ -263,31 +697,153 @@ export default function Dashboard() {
                     {item.attendance?.warning && <p className={`today-class__warning today-class__warning--${item.attendance.level}`}>{item.attendance.warning}</p>}
                   </div>
                   <div className="today-class__actions">
-                    <strong className={`today-class__state${recordStatus ? ' today-class__state--actual' : ''}`}>
-                      {recordStatus ? statusNames[recordStatus] || 'Recorded' : plan === 'attend' ? "I'll Attend" : plan === 'miss' ? "I'll Miss" : 'No intention recorded'}
-                    </strong>
-                    {plan === 'attend' && item.attendance?.projectedIfAttend != null && <span className="today-class__proj-note">Projected: {item.attendance.projectedIfAttend.toFixed(1)}%</span>}
-                    {plan === 'miss' && item.attendance?.projectedIfMiss != null && <span className="today-class__proj-note today-class__proj-note--miss">Projected: {item.attendance.projectedIfMiss.toFixed(1)}%</span>}
-                    {!recordStatus && <div className="today-class__plan-actions">
-                      <div className="today-class__intentions-group" role="group" aria-label="Attendance intention">
-                        <button className={`btn ${plan === 'attend' ? 'btn--primary' : 'btn--ghost'}`} type="button" onClick={() => savePlan(item, 'attend')} disabled={busy}>I'll Attend</button>
-                        <button className={`btn ${plan === 'miss' ? 'btn--danger' : 'btn--ghost'}`} type="button" onClick={() => savePlan(item, 'miss')} disabled={busy}>I'll Miss</button>
-                        {plan && <button className="today-class__clear" type="button" onClick={() => savePlan(item, '')} disabled={busy}>Clear</button>}
-                      </div>
-                      <div className="today-class__actual-actions" aria-label="Confirm actual attendance after class">
-                        <span>After class:</span>
-                        <button type="button" className="btn btn--present" onClick={() => confirmActual(item, 'present')} disabled={busy}>Present</button>
-                        <button type="button" className="btn btn--absent" onClick={() => confirmActual(item, 'absent')} disabled={busy}>Absent</button>
-                      </div>
-                    </div>}
-                    {recordStatus && <Link to="/attendance">Manage attendance</Link>}
+                    {recordStatus ? (
+                      /* Attendance is already recorded: display actual status and update options */
+                      <>
+                        <div className="today-class__status-row">
+                          <span className={`today-class__recorded-badge today-class__recorded-badge--${recordStatus}`}>
+                            {recordStatus === 'present' ? '✓ Present' : recordStatus === 'absent' ? '✗ Absent' : '🚫 Cancelled'}
+                          </span>
+                          <span className="today-class__recorded-label">Recorded</span>
+                        </div>
+                        <div className="today-class__actual-actions" aria-label="Update attendance">
+                          {recordStatus !== 'present' && (
+                            <button
+                              type="button"
+                              className="btn btn--present"
+                              onClick={() => updateActual(item, 'present')}
+                              disabled={busy}
+                              title="Change attendance to Present"
+                            >
+                              Change to Present
+                            </button>
+                          )}
+                          {recordStatus !== 'absent' && (
+                            <button
+                              type="button"
+                              className="btn btn--absent"
+                              onClick={() => updateActual(item, 'absent')}
+                              disabled={busy}
+                              title="Change attendance to Absent"
+                            >
+                              Change to Absent
+                            </button>
+                          )}
+                          {recordStatus !== 'cancelled' && (
+                            <button
+                              type="button"
+                              className="btn btn--cancelled"
+                              onClick={() => updateActual(item, 'cancelled')}
+                              disabled={busy}
+                              title="Change attendance to Cancelled"
+                            >
+                              Change to Cancelled
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="today-class__clear"
+                            onClick={() => clearActual(item)}
+                            disabled={busy}
+                            title="Clear this attendance record"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        <Link to="/attendance" className="today-class__att-link">Attendance analysis →</Link>
+                      </>
+                    ) : (
+                      /* Attendance has not been recorded: display initial Mark Present / Absent and intention */
+                      <>
+                        <strong className="today-class__state">
+                          {plan === 'attend' ? "I'll Attend" : plan === 'miss' ? "I'll Miss" : 'No intention recorded'}
+                        </strong>
+                        {plan === 'attend' && item.attendance?.projectedIfAttend != null && (
+                          <span className="today-class__proj-note">Projected: {item.attendance.projectedIfAttend.toFixed(1)}%</span>
+                        )}
+                        {plan === 'miss' && item.attendance?.projectedIfMiss != null && (
+                          <span className="today-class__proj-note today-class__proj-note--miss">Projected: {item.attendance.projectedIfMiss.toFixed(1)}%</span>
+                        )}
+                        <div className="today-class__actual-actions" aria-label="Mark daily attendance">
+                          <button
+                            type="button"
+                            className="btn btn--present"
+                            onClick={() => confirmActual(item, 'present')}
+                            disabled={busy}
+                            title="Mark Present (Conducted +1, Attended +1)"
+                          >
+                            Mark Present
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--absent"
+                            onClick={() => confirmActual(item, 'absent')}
+                            disabled={busy}
+                            title="Mark Absent (Conducted +1, Attended +0)"
+                          >
+                            Mark Absent
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--cancelled"
+                            onClick={() => confirmActual(item, 'cancelled')}
+                            disabled={busy}
+                            title="Mark Cancelled (Conducted +0, Attended +0)"
+                          >
+                            Mark Cancelled
+                          </button>
+                        </div>
+                        <div className="today-class__plan-actions">
+                          <div className="today-class__intentions-group" role="group" aria-label="Attendance intention">
+                            <button
+                              className={`btn ${plan === 'attend' ? 'btn--primary' : 'btn--ghost'}`}
+                              type="button"
+                              onClick={() => savePlan(item, 'attend')}
+                              disabled={busy}
+                            >
+                              I'll Attend
+                            </button>
+                            <button
+                              className={`btn ${plan === 'miss' ? 'btn--danger' : 'btn--ghost'}`}
+                              type="button"
+                              onClick={() => savePlan(item, 'miss')}
+                              disabled={busy}
+                            >
+                              I'll Miss
+                            </button>
+                            {plan && (
+                              <button
+                                className="today-class__clear"
+                                type="button"
+                                onClick={() => savePlan(item, '')}
+                                disabled={busy}
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </article>;
-              })}</div> : <div className="today-empty card">
-                <h3>No timetable classes configured for today</h3>
-                <p>Add your weekly classes or use manual entry to set up your timetable.</p>
-                <Link className="btn btn--primary" to="/timetable">Set up timetable</Link>
-              </div>}
+              })}</div> : (
+                <div className="today-empty card">
+                  {today.hasTimetable ? (
+                    <>
+                      <h3>No classes scheduled for today</h3>
+                      <p>Enjoy your free day or prepare for your upcoming sessions.</p>
+                      <Link className="btn btn--ghost" to="/timetable">View weekly timetable</Link>
+                    </>
+                  ) : (
+                    <>
+                      <h3>No timetable classes configured yet</h3>
+                      <p>Add your weekly classes or import your timetable to get started.</p>
+                      <Link className="btn btn--primary" to="/timetable">Set up timetable</Link>
+                    </>
+                  )}
+                </div>
+              )}
             </section>
           )}
 
@@ -305,9 +861,12 @@ export default function Dashboard() {
           <section className="today-section" aria-labelledby="today-exams-title">
             <div className="today-section__heading"><div><h2 id="today-exams-title">Upcoming examinations</h2><p>From your saved exam schedule.</p></div><Link className="chip" to="/exams">View exams</Link></div>
             {today.upcomingExams.length ? <div className="today-exam-list">{today.upcomingExams.map((exam) => <article className="today-exam card" key={idOf(exam)}>
-              <strong>{exam.title}</strong>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <strong>{exam.title}</strong>
+                <span className="badge badge--primary">{getExamCountdown(exam.date)}</span>
+              </div>
               <span>{exam.subject?.name || 'Subject not linked'}{exam.subject?.code ? ` (${exam.subject.code})` : ''}</span>
-              <time dateTime={new Date(exam.date).toISOString()}>{new Date(exam.date).toLocaleDateString(undefined, { dateStyle: 'medium' })}{exam.startTime ? ` · ${exam.startTime}–${exam.endTime}` : ''}</time>
+              <time dateTime={new Date(exam.date).toISOString()}>📅 {new Date(exam.date).toLocaleDateString(undefined, { dateStyle: 'medium' })}{exam.startTime ? ` · ⏰ ${exam.startTime}–${exam.endTime}` : ''}</time>
             </article>)}</div> : <div className="today-empty card"><p>No upcoming examinations are recorded.</p><Link to="/exams">Open exam schedule</Link></div>}
           </section>
 
@@ -319,7 +878,7 @@ export default function Dashboard() {
             {organizerError && <div className="alert" role="alert">{organizerError}<button type="button" className="btn btn--ghost" onClick={loadOrganizerTasks}>Retry</button></div>}
             {organizerNotice && <p className="success-message" role="status">{organizerNotice}</p>}
             <div className="today-organizer__actions"><button className="btn btn--primary" type="button" onClick={() => setAddingTask((current) => !current)}>{addingTask ? 'Close quick add' : 'Quick add task'}</button><Link to="/organizer">Manage all tasks</Link></div>
-            {addingTask && <TaskComposer onSave={saveDashboardTask} onCancel={() => setAddingTask(false)} saving={taskSaving === 'new'} />}
+            {addingTask && <TaskComposer subjects={dashboardSubjects} onSave={saveDashboardTask} onCancel={() => setAddingTask(false)} saving={taskSaving === 'new'} />}
             {organizerLoading ? <div className="today-loading"><Spinner label="Loading organizer tasks" /> Loading tasks…</div> : organizerTasks && <>
               {organizerTasks.overdue.length > 0 && <div className="today-organizer__group"><h3>Overdue · {organizerTasks.overdue.length}</h3>{organizerTasks.overdue.map((task) => <OrganizerTaskCard key={idOf(task)} task={task} today={date} compact onToggle={toggleDashboardTask} saving={taskSaving === String(idOf(task))} />)}</div>}
               <div className="today-organizer__group"><h3>Due today · {organizerTasks.today.length}</h3>{organizerTasks.today.length ? organizerTasks.today.map((task) => <OrganizerTaskCard key={idOf(task)} task={task} today={date} compact onToggle={toggleDashboardTask} saving={taskSaving === String(idOf(task))} />) : <p className="today-organizer__empty">No tasks due today.</p>}</div>
@@ -347,6 +906,65 @@ export default function Dashboard() {
               </div>}
               {!studyDashboard.nearestExam && <p className="today-study__empty">No upcoming examination is recorded. <Link to="/exams">Add an exam</Link> to prepare a dated study plan.</p>}
             </>}
+          </section>
+
+          <section className="today-section today-syllabus" aria-labelledby="today-syllabus-title">
+            <div className="today-section__heading">
+              <div>
+                <h2 id="today-syllabus-title">Syllabus Progress</h2>
+                <p>Curriculum completion tracking across all your subjects.</p>
+              </div>
+              <Link className="chip" to="/syllabus">Open Syllabus</Link>
+            </div>
+            {syllabusLoading ? (
+              <div className="today-loading"><Spinner label="Loading syllabus" /> Loading syllabus progress…</div>
+            ) : syllabusSummary.total > 0 ? (
+              <div className="dash-syllabus-card card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <div>
+                    <span style={{ fontSize: '0.85rem', color: 'var(--muted)', display: 'block' }}>Overall Completion</span>
+                    <strong style={{ fontSize: '1.6rem', fontWeight: 800 }}>{syllabusSummary.percentage}%</strong>
+                  </div>
+                  <span className="badge badge--valid">
+                    {syllabusSummary.completed} of {syllabusSummary.total} topics covered
+                  </span>
+                </div>
+                <div className="att-card__progress-wrap" style={{ margin: '0.6rem 0 1rem' }}>
+                  <div className="att-card__progress-bar">
+                    <div
+                      className="att-card__progress-fill"
+                      style={{ width: `${Math.min(syllabusSummary.percentage, 100)}%` }}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
+                  {syllabusSummary.subjects.map(({ subject, total, completed, percentage }) => (
+                    <div key={idOf(subject)} style={{ background: 'var(--paper)', padding: '0.65rem 0.8rem', borderRadius: '8px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.84rem', fontWeight: 600, marginBottom: '0.3rem' }}>
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '140px' }} title={subject.name}>
+                          {subject.name}
+                        </span>
+                        <span>{percentage}%</span>
+                      </div>
+                      <div className="att-card__progress-bar" style={{ height: '5px' }}>
+                        <div
+                          className="att-card__progress-fill"
+                          style={{ width: `${Math.min(percentage, 100)}%` }}
+                        />
+                      </div>
+                      <small style={{ color: 'var(--muted)', fontSize: '0.74rem', marginTop: '0.2rem', display: 'block' }}>
+                        {completed} of {total} topics
+                      </small>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="today-empty card">
+                <p>No syllabus topics tracked yet. Add topics to monitor your curriculum progress.</p>
+                <Link to="/syllabus">Set up syllabus topics</Link>
+              </div>
+            )}
           </section>
         </>}
 

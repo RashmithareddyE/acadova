@@ -1,6 +1,10 @@
+import { Link, useLocation } from 'react-router-dom';
 import Brand from './Brand';
 
 export default function AuthLayout({ title, subtitle, children, footer }) {
+  const location = useLocation();
+  const isLogin = location.pathname === '/login';
+
   return (
     <div className="auth">
       <aside className="auth__aside">
@@ -13,8 +17,27 @@ export default function AuthLayout({ title, subtitle, children, footer }) {
       <main className="auth__main">
         <div className="auth__mobile-brand">
           <Brand />
+          <span className="auth__mobile-tagline">Student Academic Management</span>
         </div>
         <div className="auth__card">
+          <div className="auth__tabs" role="tablist" aria-label="Authentication tabs">
+            <Link
+              to="/login"
+              className={`auth__tab ${isLogin ? 'auth__tab--active' : ''}`}
+              role="tab"
+              aria-selected={isLogin}
+            >
+              Log in
+            </Link>
+            <Link
+              to="/register"
+              className={`auth__tab ${!isLogin ? 'auth__tab--active' : ''}`}
+              role="tab"
+              aria-selected={!isLogin}
+            >
+              Create account
+            </Link>
+          </div>
           <h1>{title}</h1>
           <p className="auth__subtitle">{subtitle}</p>
           {children}

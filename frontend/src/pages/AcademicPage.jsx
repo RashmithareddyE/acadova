@@ -20,7 +20,7 @@ const CONFIG = {
     ['title', 'Title', 'text', true], ['type', 'Event type', 'calendarType', true], ['date', 'Date', 'date', true], ['endDate', 'End date (optional)', 'date'], ['description', 'Description', 'textarea'],
   ] },
   exams: { title: 'Exam Schedule', singular: 'exam', fields: [
-    ['title', 'Exam title', 'text', true], ['type', 'Exam type', 'examType', true], ['subject', 'Subject', 'subject', true], ['date', 'Exam date', 'date', true], ['startTime', 'Start time', 'time'], ['endTime', 'End time', 'time'], ['venue', 'Venue', 'text'], ['notes', 'Notes', 'textarea'],
+    ['title', 'Exam title', 'text', true], ['type', 'Exam type', 'examType', true], ['subject', 'Subject (optional for exam periods)', 'subject', false], ['date', 'Exam date / Start date', 'date', true], ['endDate', 'End date (for multi-day periods)', 'date'], ['startTime', 'Start time', 'time'], ['endTime', 'End time', 'time'], ['venue', 'Venue / Hall', 'text'], ['notes', 'Notes', 'textarea'],
   ] },
   syllabus: { title: 'Syllabus Tracker', singular: 'topic', fields: [
     ['subject', 'Subject', 'subject', true], ['unit', 'Unit', 'text', true], ['topic', 'Topic', 'text', true], ['progress', 'Progress', 'topicProgress', true],
@@ -37,11 +37,23 @@ const OPTIONS = {
     ['semester-start', 'Semester Start Date'],
     ['semester-end', 'Semester End Date'],
     ['exam', 'Examination Date'],
+    ['practical-exam', 'Practical Examination'],
+    ['assessment', 'Internal Assessment (CIE/IAT)'],
+    ['tentative-exam', 'Tentative Examination (SEE)'],
     ['deadline', 'Academic Deadline'],
     ['college', 'College Event'],
     ['event', 'Academic Event'],
   ],
-  examType: [['midterm', 'Midterm'], ['final', 'Final'], ['quiz', 'Quiz'], ['practical', 'Practical'], ['other', 'Other']],
+  examType: [
+    ['midterm', 'Midterm'],
+    ['final', 'Final'],
+    ['quiz', 'Quiz'],
+    ['practical', 'Practical Exam / Lab CIE'],
+    ['cie', 'CIE / IAT Assessment'],
+    ['see', 'Semester End Exam (SEE)'],
+    ['assessment', 'Assessment Period'],
+    ['other', 'Other Examination'],
+  ],
   sessionType: [['lecture', 'Lecture'], ['lab', 'Lab'], ['practical', 'Practical'], ['tutorial', 'Tutorial'], ['other', 'Other']],
   topicProgress: [['not-started', 'Not Started'], ['in-progress', 'In Progress'], ['completed', 'Completed']],
 };
@@ -60,6 +72,17 @@ function displayDate(value) {
   return value ? new Date(value).toLocaleDateString(undefined, { dateStyle: 'medium' }) : '';
 }
 
+function getExamCountdown(value) {
+  if (!value) return '';
+  const d = dateInput(value);
+  const now = dateInput(new Date());
+  if (d === now) return '⚡ Today!';
+  const diffDays = Math.ceil((new Date(`${d}T00:00:00Z`) - new Date(`${now}T00:00:00Z`)) / 86400000);
+  if (diffDays === 1) return '🔥 Tomorrow!';
+  if (diffDays > 1) return `⏳ In ${diffDays} days`;
+  return '✓ Past Exam';
+}
+
 export default function AcademicPage({ resource }) {
   const config = CONFIG[resource];
   const { user, logout } = useAuth();
@@ -74,6 +97,8 @@ export default function AcademicPage({ resource }) {
   const [fieldErrors, setFieldErrors] = useState({});
   const [calendarViewMode, setCalendarViewMode] = useState('monthly');
   const [calendarDate, setCalendarDate] = useState(() => new Date());
+  const [timetableDayFilter, setTimetableDayFilter] = useState('all');
+  const [syllabusSubjectFilter, setSyllabusSubjectFilter] = useState('all');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -101,6 +126,32 @@ export default function AcademicPage({ resource }) {
       return { subject, total: list.length, done, inProgress, percent: list.length ? Math.round(done * 100 / list.length) : 0 };
     });
   }, [records, resource, subjects]);
+
+  const overallSyllabusStats = useMemo(() => {
+    if (resource !== 'syllabus' || !records.length) return { total: 0, done: 0, percent: 0 };
+    const total = records.length;
+    const done = records.filter((r) => r.completed || r.progress === 'completed').length;
+    return { total, done, percent: Math.round((done * 100) / total) };
+  }, [records, resource]);
+
+  async function toggleTopicComplete(record) {
+    const id = record._id || record.id;
+    const isCompleted = Boolean(record.completed || record.progress === 'completed');
+    const nextProgress = isCompleted ? 'not-started' : 'completed';
+    const nextCompleted = !isCompleted;
+    setRecords((prev) =>
+      prev.map((r) => ((r._id || r.id) === id ? { ...r, completed: nextCompleted, progress: nextProgress } : r))
+    );
+    try {
+      await academicApi.update('syllabus', id, {
+        progress: nextProgress,
+        completed: nextCompleted,
+      });
+    } catch (err) {
+      setError(`Failed to update topic: ${err.message}`);
+      await load();
+    }
+  }
 
   function editRecord(record) {
     const next = { ...blank(config) };
@@ -213,7 +264,10 @@ export default function AcademicPage({ resource }) {
       const typeLabel = OPTIONS.calendarType.find(([val]) => val === record.type)?.[1] || record.type;
       return `${typeLabel} · ${displayDate(record.date)}${record.endDate ? ` – ${displayDate(record.endDate)}` : ''}${record.description ? ` · ${record.description}` : ''}`;
     }
-    if (resource === 'exams') return `${record.subject?.name || titleBySubject[record.subject]} · ${record.type} · ${displayDate(record.date)} · ${record.startTime}–${record.endTime}${record.venue ? ` · ${record.venue}` : ''}${record.notes ? ` · ${record.notes}` : ''}`;
+    if (resource === 'exams') {
+      const sub = record.subject?.name || titleBySubject[record.subject] || (record.isPeriod ? 'Exam Period' : 'Course Exam');
+      return `${sub} · ${record.type} · ${displayDate(record.date)}${record.endDate ? ` – ${displayDate(record.endDate)}` : ''}${record.startTime ? ` · ${record.startTime}–${record.endTime}` : ''}${record.venue ? ` · ${record.venue}` : ''}${record.notes ? ` · ${record.notes}` : ''}`;
+    }
     const progress = record.completed || record.progress === 'completed' ? 'completed' : record.progress || 'not-started';
     const progressLabel = { 'not-started': 'Not started', 'in-progress': 'In progress', completed: 'Completed' }[progress];
     return `${record.subject?.name || titleBySubject[record.subject]} · ${progressLabel}`;
@@ -221,20 +275,60 @@ export default function AcademicPage({ resource }) {
 
   const orderedRecords = useMemo(() => {
     if (resource === 'timetable') return [...records].sort((a, b) => a.weekday - b.weekday || a.startTime.localeCompare(b.startTime));
+    if (resource === 'exams') {
+      return [...records].sort((a, b) => {
+        const dateA = a.date ? new Date(a.date).getTime() : 0;
+        const dateB = b.date ? new Date(b.date).getTime() : 0;
+        if (dateA !== dateB) return dateA - dateB;
+        return (a.startTime || '').localeCompare(b.startTime || '');
+      });
+    }
+    if (resource === 'syllabus') {
+      let filtered = records;
+      if (syllabusSubjectFilter !== 'all') {
+        filtered = records.filter((r) => (r.subject?._id || r.subject) === syllabusSubjectFilter);
+      }
+      return [...filtered].sort((a, b) => (a.unit || '').localeCompare(b.unit || '') || (a.topic || '').localeCompare(b.topic || ''));
+    }
     return records;
-  }, [records, resource]);
+  }, [records, resource, syllabusSubjectFilter]);
 
   return <div className="dash academic">
-    <header className="dash__bar"><div className="dash__bar-inner"><Link to="/dashboard" aria-label="Acadova dashboard"><Brand /></Link>
+    <header className="dash__bar"><div className="dash__bar-inner">
+      <button
+        type="button"
+        className="mobile-hamburger-btn"
+        onClick={() => window.dispatchEvent(new CustomEvent('acadova:open-drawer'))}
+        aria-label="Open navigation menu"
+      >
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <line x1="3" y1="6" x2="21" y2="6" />
+          <line x1="3" y1="12" x2="21" y2="12" />
+          <line x1="3" y1="18" x2="21" y2="18" />
+        </svg>
+      </button>
+      <Link to="/dashboard" aria-label="Acadova dashboard"><Brand /></Link>
       <nav className="dash__nav" aria-label="Main">
         <Link className="dash__link" to="/dashboard">Dashboard</Link>
         {Object.entries(CONFIG).map(([key, item]) => <Link key={key} className={`dash__link${key === resource ? ' dash__link--active' : ''}`} to={`/${key}`}>{item.title.replace('Weekly ', '').replace('Academic ', '').replace(' Schedule', '')}</Link>)}
         <Link className="dash__link" to="/attendance">Attendance</Link>
         <Link className="dash__link" to="/study-planner">Study Planner</Link>
         <Link className="dash__link" to="/organizer">Organizer</Link>
+        <Link className="dash__link" to="/notes">Notes</Link>
         <Link className="dash__link" to="/copilot">Copilot</Link>
       </nav>
-      <div className="dash__user"><span className="dash__email" title={user.email}>{user.email}</span><button className="btn btn--ghost" onClick={logout}>Log out</button></div>
+      <div className="dash__user">
+        <button
+          type="button"
+          className="mobile-profile-avatar-btn"
+          onClick={() => window.dispatchEvent(new CustomEvent('acadova:open-drawer'))}
+          aria-label="Open profile menu"
+        >
+          {(user.name || user.email || 'A').charAt(0).toUpperCase()}
+        </button>
+        <span className="dash__email" title={user.email}>{user.email}</span>
+        <button className="btn btn--ghost" onClick={logout}>Log out</button>
+      </div>
     </div></header>
     <main className="dash__main"><div className="academic-heading"><div><p className="eyebrow"><Link to="/dashboard">Dashboard</Link> / Academic data</p><h1 className="dash__title">{config.title}</h1><p className="dash__lead">Create, update, and organize your academic information.</p></div>{resource === 'timetable' && orderedRecords.length > 0 && <button type="button" className="btn btn--ghost" onClick={exportTimetableCsv}>Export Timetable (CSV)</button>}</div>
       {error && <div className="alert" role="alert">{error}</div>}
@@ -244,10 +338,39 @@ export default function AcademicPage({ resource }) {
         {(resource === 'timetable' || resource === 'exams' || resource === 'syllabus') && subjects.length === 0 && <p className="academic-note">Add a subject before creating {resource === 'exams' ? 'an exam' : resource === 'syllabus' ? 'syllabus topics' : 'a class'}.</p>}
         <form onSubmit={submit} className="academic-fields">{config.fields.map(renderInput)}<div className="academic-actions"><button className="btn btn--primary" disabled={saving || ((resource === 'timetable' || resource === 'exams' || resource === 'syllabus') && !subjects.length)}>{saving && <Spinner label="Saving" />}{editing ? 'Save changes' : `Add ${config.singular}`}</button>{editing && <button type="button" className="btn btn--ghost" onClick={resetForm}>Cancel edit</button>}</div></form>
       </section>
-      {resource === 'syllabus' && <section className="academic-progress card"><h2>Subject progress</h2>{syllabusProgress.length ? syllabusProgress.map(({ subject, total, done, inProgress, percent }) => <div className="progress-row" key={subject._id || subject.id}><div><strong>{subject.name}</strong><span>{done} completed · {inProgress} in progress · {total} topics</span></div><progress value={percent} max="100">{percent}%</progress><b>{percent}%</b></div>) : <p className="empty-state">Add subjects to track syllabus progress.</p>}</section>}
+      {resource === 'syllabus' && (
+        <section className="academic-progress card">
+          <div className="overall-progress-box">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <h2 style={{ margin: 0 }}>Overall Syllabus Progress</h2>
+              <span className="badge badge--primary" style={{ fontSize: '0.9rem', fontWeight: 700 }}>
+                {overallSyllabusStats.percent}% Completed ({overallSyllabusStats.done}/{overallSyllabusStats.total} topics)
+              </span>
+            </div>
+            <progress value={overallSyllabusStats.percent} max="100" style={{ width: '100%', height: '10px' }}>
+              {overallSyllabusStats.percent}%
+            </progress>
+          </div>
+          <h3 style={{ marginTop: '1.25rem', marginBottom: '0.75rem', fontSize: '1rem', color: 'var(--text-muted)' }}>Subject Breakdown</h3>
+          {syllabusProgress.length ? (
+            syllabusProgress.map(({ subject, total, done, inProgress, percent }) => (
+              <div className="progress-row" key={subject._id || subject.id}>
+                <div>
+                  <strong>{subject.name} ({subject.code})</strong>
+                  <span>{done} completed · {inProgress} in progress · {total} topics</span>
+                </div>
+                <progress value={percent} max="100">{percent}%</progress>
+                <b>{percent}%</b>
+              </div>
+            ))
+          ) : (
+            <p className="empty-state">Add subjects to track syllabus progress.</p>
+          )}
+        </section>
+      )}
       <section className="academic-list">
         <div className="academic-list__header">
-          <h2>{resource === 'timetable' ? 'Week at a glance' : resource === 'exams' ? 'Upcoming and past exams' : `Your ${config.title.toLowerCase()}`}</h2>
+          <h2>{resource === 'timetable' ? 'Week at a glance' : resource === 'exams' ? 'Exam Schedule & Countdowns' : resource === 'syllabus' ? 'Syllabus Tracker' : `Your ${config.title.toLowerCase()}`}</h2>
           {resource === 'calendar' && (
             <div className="calendar-view-toggle">
               <button type="button" className={`btn ${calendarViewMode === 'monthly' ? 'btn--primary' : 'btn--ghost'}`} onClick={() => setCalendarViewMode('monthly')}>Monthly View</button>
@@ -255,7 +378,30 @@ export default function AcademicPage({ resource }) {
             </div>
           )}
         </div>
-        {loading ? <div className="academic-loading"><Spinner label="Loading" /> Loading your records…</div> : resource === 'calendar' && calendarViewMode === 'monthly' ? (
+        {resource === 'timetable' && (
+          <div className="timetable-day-filter" role="tablist" aria-label="Filter timetable by weekday">
+            <button
+              type="button"
+              className={`timetable-day-pill ${timetableDayFilter === 'all' ? 'is-active' : ''}`}
+              onClick={() => setTimetableDayFilter('all')}
+            >
+              All Days
+            </button>
+            {DAYS.map((dayName, idx) => (
+              <button
+                key={dayName}
+                type="button"
+                className={`timetable-day-pill ${timetableDayFilter === idx ? 'is-active' : ''}`}
+                onClick={() => setTimetableDayFilter(idx)}
+              >
+                {dayName.slice(0, 3)}
+              </button>
+            ))}
+          </div>
+        )}
+        {loading ? (
+          <div className="academic-loading"><Spinner label="Loading" /> Loading your records…</div>
+        ) : resource === 'calendar' && calendarViewMode === 'monthly' ? (
           <MonthCalendar
             records={records}
             currentDate={calendarDate}
@@ -267,15 +413,401 @@ export default function AcademicPage({ resource }) {
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
           />
-        ) : orderedRecords.length === 0 ? <div className="empty-state card">No {config.title.toLowerCase()} yet. Add your first {config.singular} above.</div> : resource === 'timetable' ? DAYS.map((day, index) => { const items = orderedRecords.filter((record) => record.weekday === index); return <div className="week-day" key={day}><h3>{day}</h3>{items.length ? items.map((record) => <RecordCard key={record._id || record.id} record={record} title={recordTitle(record)} detail={details(record)} editing={editing} removing={removing} onEdit={editRecord} onRemove={removeRecord} />) : <p className="day-empty">No classes</p>}</div>; }) : orderedRecords.map((record) => <RecordCard key={record._id || record.id} record={record} title={recordTitle(record)} detail={details(record)} editing={editing} removing={removing} onEdit={editRecord} onRemove={removeRecord} />)}
+        ) : resource === 'exams' ? (
+          orderedRecords.length === 0 ? (
+            <div className="empty-state card">No exams scheduled yet. Add your upcoming exam above or import from academic calendar.</div>
+          ) : (
+            <div className="exams-view-container">
+              {/* Calendar-Derived Examination Periods */}
+              {orderedRecords.some((r) => r.isPeriod) && (
+                <section className="exam-periods-section">
+                  <div className="exam-periods-section__header">
+                    <div>
+                      <h2>Academic Calendar Examination Periods</h2>
+                      <p style={{ margin: '0.2rem 0', fontSize: '0.85rem', color: 'var(--muted)' }}>
+                        Institutional assessment and examination windows established by the College Academic Calendar.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="exam-periods-grid">
+                    {orderedRecords.filter((r) => r.isPeriod).map((record) => (
+                      <ExamPeriodCard
+                        key={record._id || record.id}
+                        record={record}
+                        removing={removing}
+                        onEdit={editRecord}
+                        onRemove={removeRecord}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Subject-Specific Examination Schedule */}
+              <section className="subject-exams-section">
+                <div className="exam-periods-section__header">
+                  <div>
+                    <h2>Subject Examination Schedule</h2>
+                    <p style={{ margin: '0.2rem 0', fontSize: '0.85rem', color: 'var(--muted)' }}>
+                      Individual course exam sessions, venue details, and timings.
+                    </p>
+                  </div>
+                </div>
+                {orderedRecords.filter((r) => !r.isPeriod).length === 0 ? (
+                  <div className="empty-state card" style={{ padding: '1rem' }}>
+                    No subject-specific exams added yet. Use the form above to add an exam for any course.
+                  </div>
+                ) : (
+                  <div className="exams-grid">
+                    {orderedRecords.filter((r) => !r.isPeriod).map((record) => (
+                      <ExamRecordCard
+                        key={record._id || record.id}
+                        record={record}
+                        titleBySubject={titleBySubject}
+                        editing={editing}
+                        removing={removing}
+                        onEdit={editRecord}
+                        onRemove={removeRecord}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+          )
+        ) : resource === 'syllabus' ? (
+          <div className="syllabus-view">
+            <div className="timetable-day-filter" role="tablist" aria-label="Filter syllabus by subject">
+              <button
+                type="button"
+                className={`timetable-day-pill ${syllabusSubjectFilter === 'all' ? 'is-active' : ''}`}
+                onClick={() => setSyllabusSubjectFilter('all')}
+              >
+                All Subjects ({records.length})
+              </button>
+              {subjects.map((s) => {
+                const sid = s._id || s.id;
+                const count = records.filter((r) => (r.subject?._id || r.subject) === sid).length;
+                return (
+                  <button
+                    key={sid}
+                    type="button"
+                    className={`timetable-day-pill ${syllabusSubjectFilter === sid ? 'is-active' : ''}`}
+                    onClick={() => setSyllabusSubjectFilter(sid)}
+                  >
+                    {s.code || s.name} ({count})
+                  </button>
+                );
+              })}
+            </div>
+            {orderedRecords.length === 0 ? (
+              <div className="empty-state card">No syllabus topics found for this filter. Add topics above.</div>
+            ) : (
+              <div className="syllabus-topics-list">
+                {orderedRecords.map((record) => (
+                  <SyllabusTopicCard
+                    key={record._id || record.id}
+                    record={record}
+                    titleBySubject={titleBySubject}
+                    editing={editing}
+                    removing={removing}
+                    onEdit={editRecord}
+                    onRemove={removeRecord}
+                    onToggle={toggleTopicComplete}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        ) : orderedRecords.length === 0 ? (
+          <div className="empty-state card">No {config.title.toLowerCase()} yet. Add your first {config.singular} above.</div>
+        ) : resource === 'timetable' ? (
+          (timetableDayFilter === 'all' ? DAYS.map((day, index) => ({ day, index })) : [{ day: DAYS[timetableDayFilter], index: timetableDayFilter }]).map(({ day, index }) => {
+            const items = orderedRecords.filter((record) => record.weekday === index);
+            return (
+              <div className="week-day" key={day}>
+                <div className="week-day__header">
+                  <h3>{day}</h3>
+                  <span className="week-day__count">{items.length} {items.length === 1 ? 'class' : 'classes'}</span>
+                </div>
+                {items.length ? (
+                  <div className="timetable-grid">
+                    {items.map((record) => (
+                      <TimetableRecordCard
+                        key={record._id || record.id}
+                        record={record}
+                        titleBySubject={titleBySubject}
+                        editing={editing}
+                        removing={removing}
+                        onEdit={editRecord}
+                        onRemove={removeRecord}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <p className="day-empty">No classes scheduled for {day}</p>
+                )}
+              </div>
+            );
+          })
+        ) : (
+          orderedRecords.map((record) => (
+            <RecordCard
+              key={record._id || record.id}
+              record={record}
+              title={recordTitle(record)}
+              detail={details(record)}
+              editing={editing}
+              removing={removing}
+              onEdit={editRecord}
+              onRemove={removeRecord}
+            />
+          ))
+        )}
       </section>
     </main>
   </div>;
 }
 
+function TimetableRecordCard({ record, titleBySubject, editing, removing, onEdit, onRemove }) {
+  const id = record._id || record.id;
+  const subjectName = record.subject?.name || titleBySubject[record.subject] || 'Subject';
+  const subjectCode = record.subject?.code || '';
+  const sessionType = record.sessionType || 'Lecture';
+  const isLab = sessionType.toLowerCase() === 'lab' || sessionType.toLowerCase() === 'practical';
+
+  return (
+    <article className={`timetable-card card ${isLab ? 'timetable-card--lab' : 'timetable-card--lecture'}`}>
+      <div className="timetable-card__top">
+        <div className="timetable-card__time">
+          <strong>{record.startTime}</strong>
+          <span>–</span>
+          <strong>{record.endTime}</strong>
+        </div>
+        <span className={`session-badge ${isLab ? 'session-badge--lab' : 'session-badge--lecture'}`}>
+          {isLab ? '🔬 ' : '📖 '}{sessionType}
+        </span>
+      </div>
+      <div className="timetable-card__body">
+        <h4 className="timetable-card__title">{subjectName}</h4>
+        {subjectCode && <span className="timetable-card__code">{subjectCode}</span>}
+      </div>
+      <div className="timetable-card__meta">
+        {record.teacher && (
+          <span className="timetable-meta-chip">
+            <span aria-hidden="true">👤</span> {record.teacher}
+          </span>
+        )}
+        {record.location && (
+          <span className="timetable-meta-chip">
+            <span aria-hidden="true">📍</span> {record.location}
+          </span>
+        )}
+      </div>
+      <div className="academic-record__actions timetable-card__actions">
+        <button className="btn btn--ghost" onClick={() => onEdit(record)}>Edit</button>
+        <button className="btn btn--ghost" onClick={() => onRemove(record)} disabled={removing === id}>
+          {removing === id ? 'Deleting…' : 'Delete'}
+        </button>
+      </div>
+    </article>
+  );
+}
+
 function RecordCard({ record, title, detail, editing, removing, onEdit, onRemove }) {
   const id = record._id || record.id;
-  return <article className="academic-record card"><div><h3>{title}</h3><p>{detail}</p></div><div className="academic-record__actions"><button className="btn btn--ghost" onClick={() => onEdit(record)}>Edit</button><button className="btn btn--ghost" onClick={() => onRemove(record)} disabled={removing === id}>{removing === id ? 'Deleting…' : 'Delete'}</button></div></article>;
+  const isHoliday = record.type === 'holiday';
+  const isWorkingSat = record.type === 'working-saturday' || record.type === 'special-working-day';
+  const isExam = record.type === 'exam';
+  return (
+    <article className="academic-record card">
+      <div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.25rem' }}>
+          <h3 style={{ margin: 0 }}>{title}</h3>
+          {record.type && (
+            <span className={`badge ${isHoliday ? 'badge--invalid' : isWorkingSat ? 'badge--review' : isExam ? 'badge--primary' : 'badge--valid'}`} style={{ textTransform: 'capitalize' }}>
+              {isHoliday ? '🎉 Holiday' : isWorkingSat ? '⚡ Working Day' : isExam ? '📝 Exam' : record.type.replace('-', ' ')}
+            </span>
+          )}
+        </div>
+        <p>{detail}</p>
+      </div>
+      <div className="academic-record__actions">
+        <button className="btn btn--ghost" onClick={() => onEdit(record)}>Edit</button>
+        <button className="btn btn--ghost" onClick={() => onRemove(record)} disabled={removing === id}>{removing === id ? 'Deleting…' : 'Delete'}</button>
+      </div>
+    </article>
+  );
+}
+
+function ExamPeriodCard({ record, removing, onEdit, onRemove }) {
+  const id = record._id || record.id;
+  const countdown = getExamCountdown(record.date);
+  const isToday = countdown.includes('Today');
+  const isTomorrow = countdown.includes('Tomorrow');
+  const isPast = countdown.includes('Past');
+  const countdownClass = isToday
+    ? 'exam-countdown-chip--today'
+    : isTomorrow
+    ? 'exam-countdown-chip--tomorrow'
+    : isPast
+    ? 'exam-countdown-chip--past'
+    : 'exam-countdown-chip--upcoming';
+
+  return (
+    <article className="card exam-period-card">
+      <div className="exam-period-card__header">
+        <div>
+          <span className={`exam-period-badge ${record.isTentative ? 'exam-period-badge--tentative' : ''}`}>
+            {record.isTentative ? '⚡ Tentative Period' : '🏛️ Academic Period'}
+          </span>
+          <h3 style={{ margin: '0.4rem 0 0.2rem', fontSize: '1.05rem', fontWeight: 700 }}>{record.title}</h3>
+        </div>
+        <span className={`exam-countdown-chip ${countdownClass}`}>{countdown}</span>
+      </div>
+
+      <div style={{ margin: '0.6rem 0', fontSize: '0.88rem', color: 'var(--ink)' }}>
+        <span>📅 <strong>Window:</strong> {displayDate(record.date)}{record.endDate ? ` to ${displayDate(record.endDate)}` : ' onwards'}</span>
+      </div>
+
+      {record.academicYear && (
+        <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginBottom: '0.6rem' }}>
+          <span>Academic Year: {record.academicYear}{record.semester ? ` · Semester ${record.semester}` : ''}</span>
+        </div>
+      )}
+
+      {record.notes && <p className="exam-card__notes">{record.notes}</p>}
+
+      <div className="academic-record__actions exam-card__actions" style={{ marginTop: '0.75rem' }}>
+        <button type="button" className="btn btn--ghost" onClick={() => onEdit(record)}>Edit</button>
+        <button
+          type="button"
+          className="btn btn--ghost"
+          onClick={() => onRemove(record)}
+          disabled={removing === id}
+        >
+          {removing === id ? 'Deleting…' : 'Delete'}
+        </button>
+      </div>
+    </article>
+  );
+}
+
+function ExamRecordCard({ record, titleBySubject, editing, removing, onEdit, onRemove }) {
+  const id = record._id || record.id;
+  const subjectName = record.subject?.name || titleBySubject[record.subject] || 'Subject';
+  const subjectCode = record.subject?.code || '';
+  const countdown = getExamCountdown(record.date);
+  const isToday = countdown.includes('Today');
+  const isTomorrow = countdown.includes('Tomorrow');
+  const isPast = countdown.includes('Past');
+  const countdownClass = isToday
+    ? 'exam-countdown-chip--today'
+    : isTomorrow
+    ? 'exam-countdown-chip--tomorrow'
+    : isPast
+    ? 'exam-countdown-chip--past'
+    : 'exam-countdown-chip--upcoming';
+
+  return (
+    <article className="card exam-card-custom">
+      <div className="exam-card__header">
+        <div>
+          <span className="exam-card__type-badge">{record.type || 'Exam'}</span>
+          <h3 className="exam-card__title">{record.title}</h3>
+        </div>
+        <span className={`exam-countdown-chip ${countdownClass}`}>{countdown}</span>
+      </div>
+
+      <div className="exam-card__subject">
+        <span className="exam-card__subject-badge">{subjectCode || 'SUB'}</span>
+        <span className="exam-card__subject-name">{subjectName}</span>
+      </div>
+
+      <div className="exam-card__meta-grid">
+        <div className="exam-card__meta-item">
+          <span className="meta-icon" aria-hidden="true">📅</span>
+          <span>{displayDate(record.date)}</span>
+        </div>
+        {record.startTime && (
+          <div className="exam-card__meta-item">
+            <span className="meta-icon" aria-hidden="true">⏰</span>
+            <span>{record.startTime}{record.endTime ? ` – ${record.endTime}` : ''}</span>
+          </div>
+        )}
+        {record.venue && (
+          <div className="exam-card__meta-item">
+            <span className="meta-icon" aria-hidden="true">📍</span>
+            <span>{record.venue}</span>
+          </div>
+        )}
+      </div>
+
+      {record.notes && <p className="exam-card__notes">{record.notes}</p>}
+
+      <div className="academic-record__actions exam-card__actions">
+        <button type="button" className="btn btn--ghost" onClick={() => onEdit(record)}>Edit</button>
+        <button
+          type="button"
+          className="btn btn--ghost"
+          onClick={() => onRemove(record)}
+          disabled={removing === id}
+        >
+          {removing === id ? 'Deleting…' : 'Delete'}
+        </button>
+      </div>
+    </article>
+  );
+}
+
+function SyllabusTopicCard({ record, titleBySubject, editing, removing, onEdit, onRemove, onToggle }) {
+  const id = record._id || record.id;
+  const isDone = Boolean(record.completed || record.progress === 'completed');
+  const subjectName = record.subject?.name || titleBySubject[record.subject] || 'Subject';
+  const subjectCode = record.subject?.code || '';
+
+  return (
+    <article className={`card syllabus-topic-card ${isDone ? 'syllabus-topic-card--completed' : ''}`}>
+      <div className="syllabus-topic-card__main">
+        <button
+          type="button"
+          className={`syllabus-check-btn ${isDone ? 'is-completed' : ''}`}
+          onClick={() => onToggle(record)}
+          title={isDone ? 'Mark topic as incomplete' : 'Mark topic as completed'}
+          aria-label={isDone ? 'Mark as incomplete' : 'Mark as complete'}
+        >
+          {isDone ? (
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          ) : (
+            <span className="syllabus-check-btn__circle" />
+          )}
+        </button>
+        <div className="syllabus-topic-card__content">
+          <div className="syllabus-topic-card__header">
+            <span className="syllabus-unit-tag">{record.unit || 'Topic'}</span>
+            <span className="syllabus-subject-tag">{subjectCode || subjectName}</span>
+            <span className={`badge ${isDone ? 'badge--valid' : record.progress === 'in-progress' ? 'badge--review' : 'badge--neutral'}`}>
+              {isDone ? '✓ Completed' : record.progress === 'in-progress' ? '⚡ In Progress' : '○ Not Started'}
+            </span>
+          </div>
+          <h4 className={`syllabus-topic-card__title ${isDone ? 'is-completed' : ''}`}>{record.topic}</h4>
+        </div>
+      </div>
+      <div className="academic-record__actions syllabus-topic-card__actions">
+        <button type="button" className="btn btn--ghost" onClick={() => onEdit(record)}>Edit</button>
+        <button
+          type="button"
+          className="btn btn--ghost"
+          onClick={() => onRemove(record)}
+          disabled={removing === id}
+        >
+          {removing === id ? 'Deleting…' : 'Delete'}
+        </button>
+      </div>
+    </article>
+  );
 }
 
 function MonthCalendar({ records, currentDate, onMonthChange, onEdit, onSelectDate }) {
@@ -291,8 +823,14 @@ function MonthCalendar({ records, currentDate, onMonthChange, onEdit, onSelectDa
   const prevMonthDays = new Date(year, month, 0).getDate();
 
   const todayStr = (() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const map = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+    return `${map.year}-${map.month}-${map.day}`;
   })();
 
   const prevMonth = () => onMonthChange(new Date(year, month - 1, 1));

@@ -25,8 +25,41 @@ function SessionCard({ session, onSave, onDelete, saving }) {
 
   const endMinutes = Number(draft.startTime?.slice(0, 2)) * 60 + Number(draft.startTime?.slice(3, 5)) + Number(draft.durationMinutes);
   const endTime = Number.isFinite(endMinutes) ? `${String(Math.floor(endMinutes / 60)).padStart(2, '0')}:${String(endMinutes % 60).padStart(2, '0')}` : '';
+
+  function toggleStatus() {
+    const nextStatus = draft.status === 'completed' ? 'planned' : 'completed';
+    setDraft((prev) => ({ ...prev, status: nextStatus }));
+    onSave(session._id, { ...draft, status: nextStatus });
+  }
+
   return <article className={`planner-session card planner-session--${draft.status}`}>
-    <div className="planner-session__summary"><strong>{session.subject?.name || 'Subject'} · {session.topicLabel}</strong><span>{session.topic?.unit || ''}{session.exam?.title ? ` · ${session.exam.title}` : ''}</span><span>{draft.startTime}–{endTime} · {draft.durationMinutes} min</span></div>
+    <div className="planner-session__summary">
+      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+        <button
+          type="button"
+          className={`syllabus-check-btn ${draft.status === 'completed' ? 'is-completed' : ''}`}
+          onClick={toggleStatus}
+          disabled={saving}
+          title={draft.status === 'completed' ? 'Mark as planned' : 'Mark as completed'}
+          aria-label="Toggle completion status"
+        >
+          {draft.status === 'completed' ? (
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          ) : (
+            <span className="syllabus-check-btn__circle" />
+          )}
+        </button>
+        <div>
+          <strong>{session.subject?.name || 'Subject'} · {session.topicLabel}</strong>
+          <div>
+            <span>{session.topic?.unit || ''}{session.exam?.title ? ` · ${session.exam.title}` : ''}</span>
+            <span style={{ marginLeft: '0.5rem', color: 'var(--text-muted)' }}>{draft.startTime}–{endTime} · {draft.durationMinutes} min</span>
+          </div>
+        </div>
+      </div>
+    </div>
     <div className="planner-session__controls"><label>Date<input type="date" value={draft.date} onChange={(e) => setDraft({ ...draft, date: e.target.value, status: draft.status === 'skipped' ? 'planned' : draft.status })} /></label><label>Start<input type="time" value={draft.startTime} onChange={(e) => setDraft({ ...draft, startTime: e.target.value })} /></label><label>Minutes<input type="number" min="15" max="180" step="5" value={draft.durationMinutes} onChange={(e) => setDraft({ ...draft, durationMinutes: Number(e.target.value) })} /></label><label>Status<select value={draft.status} onChange={(e) => setDraft({ ...draft, status: e.target.value })}><option value="planned">Planned</option><option value="completed">Completed</option><option value="skipped">Skipped</option></select></label><button className="btn btn--primary" onClick={() => onSave(session._id, draft)} disabled={saving}>{saving ? 'Saving…' : 'Save session'}</button><button className="planner-session__remove" type="button" onClick={() => onDelete(session)} disabled={saving}>Remove session</button></div>
   </article>;
 }
@@ -38,6 +71,14 @@ export default function StudyPlannerPage() {
   const [summary, setSummary] = useState(null); const [recommendation, setRecommendation] = useState(null);
   const [preview, setPreview] = useState(null);
   const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(''); const [error, setError] = useState(''); const [notice, setNotice] = useState('');
+  const [newSession, setNewSession] = useState({
+    subject: '',
+    topicLabel: '',
+    date: todayString(),
+    startTime: '18:00',
+    durationMinutes: 45,
+  });
+  const [creatingSession, setCreatingSession] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -105,6 +146,42 @@ export default function StudyPlannerPage() {
     finally { setSaving(''); }
   }
 
+  async function handleCreateSession(e) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    if (!newSession.subject) {
+      setError('Please select a subject for the study session.');
+      return;
+    }
+    if (!newSession.topicLabel.trim()) {
+      setError('Please enter a topic label for the study session.');
+      return;
+    }
+    setCreatingSession(true);
+    try {
+      await studyPlannerApi.createSession({
+        subject: newSession.subject,
+        topicLabel: newSession.topicLabel.trim(),
+        date: newSession.date,
+        startTime: newSession.startTime,
+        durationMinutes: Number(newSession.durationMinutes) || 45,
+      });
+      setNotice(`Study session "${newSession.topicLabel}" scheduled successfully.`);
+      setNewSession((prev) => ({
+        ...prev,
+        topicLabel: '',
+        startTime: '18:00',
+        durationMinutes: 45,
+      }));
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setCreatingSession(false);
+    }
+  }
+
   function renderSessionGroups(list) {
     const groups = groupByDate(list);
     return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([day, items]) => <div className="planner-day" key={day}>
@@ -113,7 +190,46 @@ export default function StudyPlannerPage() {
   }
 
   return <div className="dash study-planner-page">
-    <header className="dash__bar"><div className="dash__bar-inner"><Link to="/dashboard" aria-label="Acadova dashboard"><Brand /></Link><nav className="dash__nav" aria-label="Main"><Link className="dash__link" to="/dashboard">Dashboard</Link><Link className="dash__link" to="/subjects">Subjects</Link><Link className="dash__link" to="/timetable">Timetable</Link><Link className="dash__link" to="/calendar">Calendar</Link><Link className="dash__link" to="/exams">Exams</Link><Link className="dash__link" to="/syllabus">Syllabus</Link><Link className="dash__link" to="/attendance">Attendance</Link><Link className="dash__link dash__link--active" to="/study-planner" aria-current="page">Study Planner</Link><Link className="dash__link" to="/organizer">Organizer</Link><Link className="dash__link" to="/copilot">Copilot</Link></nav><div className="dash__user"><span className="dash__email" title={user.email}>{user.email}</span><button className="btn btn--ghost" onClick={logout}>Log out</button></div></div></header>
+    <header className="dash__bar"><div className="dash__bar-inner">
+      <button
+        type="button"
+        className="mobile-hamburger-btn"
+        onClick={() => window.dispatchEvent(new CustomEvent('acadova:open-drawer'))}
+        aria-label="Open navigation menu"
+      >
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <line x1="3" y1="6" x2="21" y2="6" />
+          <line x1="3" y1="12" x2="21" y2="12" />
+          <line x1="3" y1="18" x2="21" y2="18" />
+        </svg>
+      </button>
+      <Link to="/dashboard" aria-label="Acadova dashboard"><Brand /></Link>
+      <nav className="dash__nav" aria-label="Main">
+        <Link className="dash__link" to="/dashboard">Dashboard</Link>
+        <Link className="dash__link" to="/subjects">Subjects</Link>
+        <Link className="dash__link" to="/timetable">Timetable</Link>
+        <Link className="dash__link" to="/calendar">Calendar</Link>
+        <Link className="dash__link" to="/exams">Exams</Link>
+        <Link className="dash__link" to="/syllabus">Syllabus</Link>
+        <Link className="dash__link" to="/attendance">Attendance</Link>
+        <Link className="dash__link dash__link--active" to="/study-planner" aria-current="page">Study Planner</Link>
+        <Link className="dash__link" to="/organizer">Organizer</Link>
+        <Link className="dash__link" to="/notes">Notes</Link>
+        <Link className="dash__link" to="/copilot">Copilot</Link>
+      </nav>
+      <div className="dash__user">
+        <button
+          type="button"
+          className="mobile-profile-avatar-btn"
+          onClick={() => window.dispatchEvent(new CustomEvent('acadova:open-drawer'))}
+          aria-label="Open profile menu"
+        >
+          {(user.name || user.email || 'A').charAt(0).toUpperCase()}
+        </button>
+        <span className="dash__email" title={user.email}>{user.email}</span>
+        <button className="btn btn--ghost" onClick={logout}>Log out</button>
+      </div>
+    </div></header>
     <main className="dash__main">
       <div className="academic-heading"><div><p className="eyebrow"><Link to="/dashboard">Dashboard</Link> / Study Planner</p><h1 className="dash__title">Personalized exam planner</h1><p className="dash__lead">A deterministic study schedule from your confirmed exams, unfinished syllabus, and availability. No generated academic facts.</p></div></div>
       {error && <div className="alert" role="alert">{error}</div>}{notice && <p className="success-message" role="status">{notice}</p>}
@@ -146,7 +262,87 @@ export default function StudyPlannerPage() {
         {summary && <section className="planner-feedback card"><h2>Last applied plan coverage</h2><p>Scheduled {summary.scheduledTopics} of {summary.unfinishedTopics} unfinished confirmed syllabus topics.</p>{summary.unscheduledTopics.length > 0 && <div className="planner-warning" role="status"><strong>Limited preparation time:</strong> {summary.unscheduledTopics.length} topic(s) did not fit before their examinations. Acadova does not infer topic importance; use your course guidance to decide what to prioritize.{summary.unscheduledTopics.map((item) => <span key={`${item.subject}-${item.topic}`}>{item.subject} · {item.topic} (exam {item.examDate})</span>)}</div>}{summary.subjectsWithoutSyllabus.map((item) => <p key={item.subject}>No syllabus topics are available for {item.subject}; no topic sessions were invented.</p>)}{recommendation?.messages?.map((message) => <p className="planner-recommendation" key={message}><strong>Planner recommendation:</strong> {message}</p>)}</section>}
 
         <section className="planner-schedule">
-          <div className="planner-section-heading"><div><h2>Study sessions</h2><p>Sessions are not marked as syllabus-complete automatically. Update topic progress separately on the <Link to="/syllabus">syllabus page</Link>.</p></div></div>
+          <div className="planner-section-heading">
+            <div>
+              <h2>Study sessions</h2>
+              <p>Schedule custom study sessions or use the automatic planner above. Timetable class collisions are checked automatically.</p>
+            </div>
+          </div>
+
+          <div className="card planner-custom-form" style={{ marginBottom: '1.5rem' }}>
+            <h3 style={{ marginTop: 0, marginBottom: '0.75rem', fontSize: '1.05rem' }}>Schedule a Study Session</h3>
+            <form onSubmit={handleCreateSession} className="planner-custom-grid">
+              <label>
+                Subject *
+                <select
+                  required
+                  value={newSession.subject}
+                  onChange={(e) => setNewSession({ ...newSession, subject: e.target.value })}
+                >
+                  <option value="">Select subject</option>
+                  {subjects.map((s) => (
+                    <option key={s._id || s.id} value={s._id || s.id}>
+                      {s.name} ({s.code})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                Topic or Chapter *
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Unit 2: Cache Memory"
+                  value={newSession.topicLabel}
+                  onChange={(e) => setNewSession({ ...newSession, topicLabel: e.target.value })}
+                />
+              </label>
+
+              <label>
+                Date *
+                <input
+                  type="date"
+                  required
+                  value={newSession.date}
+                  onChange={(e) => setNewSession({ ...newSession, date: e.target.value })}
+                />
+              </label>
+
+              <label>
+                Start Time *
+                <input
+                  type="time"
+                  required
+                  value={newSession.startTime}
+                  onChange={(e) => setNewSession({ ...newSession, startTime: e.target.value })}
+                />
+              </label>
+
+              <label>
+                Duration
+                <select
+                  value={newSession.durationMinutes}
+                  onChange={(e) => setNewSession({ ...newSession, durationMinutes: Number(e.target.value) })}
+                >
+                  {[15, 25, 30, 45, 60, 75, 90, 120].map((m) => (
+                    <option key={m} value={m}>{m} minutes</option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="planner-custom-submit">
+                <button
+                  type="submit"
+                  className="btn btn--primary"
+                  disabled={creatingSession || !subjects.length}
+                >
+                  {creatingSession ? 'Scheduling…' : '+ Schedule Session'}
+                </button>
+              </div>
+            </form>
+          </div>
+
           <h3 className="planner-list-title">Today's planned sessions</h3>{plannedToday.length ? renderSessionGroups(plannedToday) : <p className="planner-empty-note">No planned study sessions for today.</p>}
           <h3 className="planner-list-title">Upcoming planned sessions</h3>{upcomingSessions.length ? renderSessionGroups(upcomingSessions) : <p className="planner-empty-note">No upcoming planned sessions.</p>}
           {overdueSessions.length > 0 && <><h3 className="planner-list-title">Past planned sessions to review</h3>{renderSessionGroups(overdueSessions)}</>}

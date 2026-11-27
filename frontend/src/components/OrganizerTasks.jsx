@@ -5,22 +5,30 @@ export const EMPTY_TASK = () => ({
   title: '',
   description: '',
   category: 'assignment',
+  subject: '',
   dueDate: '',
   dueTime: '',
   priority: 'medium',
   status: 'pending',
 });
 
-export function TaskComposer({ task, onSave, onCancel, saving = false }) {
+export function TaskComposer({ task, subjects = [], onSave, onCancel, saving = false }) {
   const [quickText, setQuickText] = useState('');
-  const [draft, setDraft] = useState(task ? { ...EMPTY_TASK(), ...task } : EMPTY_TASK());
+  const [draft, setDraft] = useState(() => {
+    if (!task) return EMPTY_TASK();
+    return {
+      ...EMPTY_TASK(),
+      ...task,
+      subject: task.subject?._id || task.subject || '',
+    };
+  });
   const [showForm, setShowForm] = useState(Boolean(task));
   const [dateIssue, setDateIssue] = useState('');
 
   function parseQuickEntry(event) {
     event.preventDefault();
     const parsed = parseQuickTask(quickText);
-    setDraft({ ...EMPTY_TASK(), title: parsed.title, dueDate: parsed.dueDate });
+    setDraft({ ...EMPTY_TASK(), title: parsed.title, dueDate: parsed.dueDate, subject: draft.subject || '' });
     setDateIssue(parsed.dateIssue);
     setShowForm(true);
   }
@@ -29,6 +37,7 @@ export function TaskComposer({ task, onSave, onCancel, saving = false }) {
     event.preventDefault();
     await onSave({
       ...draft,
+      subject: draft.subject || null,
       description: draft.description || '',
       dueTime: draft.dueTime || '',
     });
@@ -50,6 +59,7 @@ export function TaskComposer({ task, onSave, onCancel, saving = false }) {
       <label>Task title<input required maxLength="160" value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
       <label>Description <span className="organizer-optional">(optional)</span><textarea rows="2" maxLength="2000" value={draft.description || ''} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label>
       <label>Category<select value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.target.value })}><option value="assignment">Assignment</option><option value="study">Study</option><option value="personal">Personal</option><option value="other">Other</option></select></label>
+      <label>Subject <span className="organizer-optional">(optional)</span><select value={draft.subject || ''} onChange={(event) => setDraft({ ...draft, subject: event.target.value })}><option value="">No subject linked</option>{subjects.map((s) => <option key={s._id || s.id} value={s._id || s.id}>{s.name} ({s.code})</option>)}</select></label>
       <label>Due date<input type="date" required value={draft.dueDate || ''} onChange={(event) => { setDraft({ ...draft, dueDate: event.target.value }); setDateIssue(''); }} /></label>
       <label>Due time <span className="organizer-optional">(optional)</span><input type="time" value={draft.dueTime || ''} onChange={(event) => setDraft({ ...draft, dueTime: event.target.value })} /></label>
       <label>Priority<select value={draft.priority} onChange={(event) => setDraft({ ...draft, priority: event.target.value })}><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
@@ -71,7 +81,13 @@ export function OrganizerTaskCard({ task, today, onToggle, onEdit, onDelete, sav
       {task.status === 'completed' ? '✓' : '○'}
     </button>
     <div className="organizer-task__body">
-      <div className="organizer-task__title-row"><h3>{task.title}</h3>{task.priority === 'high' && <span className="organizer-task__priority">High priority</span>}</div>
+      <div className="organizer-task__title-row">
+        <h3>{task.title}</h3>
+        <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+          {task.subject && <span className="badge badge--primary">{task.subject.code || task.subject.name}</span>}
+          {task.priority === 'high' && <span className="organizer-task__priority">High priority</span>}
+        </div>
+      </div>
       <p className="organizer-task__meta"><span>{task.category}</span><span>{isOverdue ? 'Overdue' : task.status === 'completed' ? 'Completed' : 'Due'} {dateText}{task.dueTime ? ` · ${task.dueTime}` : ''}</span></p>
       {task.description && <p className="organizer-task__description">{task.description}</p>}
     </div>

@@ -70,6 +70,18 @@ export default function CopilotPage() {
     <div className="copilot-page dash">
       <header className="dash__bar">
         <div className="dash__bar-inner">
+          <button
+            type="button"
+            className="mobile-hamburger-btn"
+            onClick={() => window.dispatchEvent(new CustomEvent('acadova:open-drawer'))}
+            aria-label="Open navigation menu"
+          >
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
           <Brand />
           <nav className="dash__nav" aria-label="Main navigation">
             <Link className="dash__link" to="/dashboard">Dashboard</Link>
@@ -81,9 +93,18 @@ export default function CopilotPage() {
             <Link className="dash__link" to="/attendance">Attendance</Link>
             <Link className="dash__link" to="/study-planner">Study Planner</Link>
             <Link className="dash__link" to="/organizer">Organizer</Link>
+            <Link className="dash__link" to="/notes">Notes</Link>
             <Link className="dash__link dash__link--active" to="/copilot" aria-current="page">Copilot</Link>
           </nav>
           <div className="dash__user">
+            <button
+              type="button"
+              className="mobile-profile-avatar-btn"
+              onClick={() => window.dispatchEvent(new CustomEvent('acadova:open-drawer'))}
+              aria-label="Open profile menu"
+            >
+              {(user.name || user.email || 'A').charAt(0).toUpperCase()}
+            </button>
             <span className="dash__email" title={user.email}>{user.email}</span>
             <button className="btn btn--ghost" type="button" onClick={logout}>
               Log out

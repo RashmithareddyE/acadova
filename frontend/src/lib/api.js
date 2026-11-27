@@ -32,11 +32,19 @@ async function request(path, { method = 'GET', body } = {}) {
   try {
     data = await response.json();
   } catch {
-    // Non-JSON response; handled below.
+    // Non-JSON response (e.g. proxy HTML response on gateway errors)
   }
 
   if (!response.ok) {
-    throw new ApiError(data?.message || 'Something went wrong. Please try again.', {
+    let fallbackMessage = 'Something went wrong. Please try again.';
+    if (response.status === 502 || response.status === 504) {
+      fallbackMessage = 'Cannot connect to backend server. Please verify the backend is running.';
+    } else if (response.status === 503) {
+      fallbackMessage = 'Database service is temporarily unavailable. Please verify MongoDB is running.';
+    } else if (response.status >= 500) {
+      fallbackMessage = 'The server encountered an error. Please try again.';
+    }
+    throw new ApiError(data?.message || fallbackMessage, {
       status: response.status,
       errors: data?.errors,
     });
@@ -64,7 +72,17 @@ export const attendanceApi = {
   target: () => api.get('/attendance/target'),
   setTarget: (target) => api.put('/attendance/target', { target }),
   schedule: (from, days = 1) => api.get(`/attendance/schedule?from=${encodeURIComponent(from)}&days=${days}`),
-  records: (date) => api.get(`/attendance/records?date=${encodeURIComponent(date)}`),
+  records: (arg) => {
+    if (typeof arg === 'string' && arg) {
+      return api.get(`/attendance/records?date=${encodeURIComponent(arg)}`);
+    }
+    if (arg && typeof arg === 'object') {
+      const params = new URLSearchParams(Object.entries(arg).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+      const qs = params.toString();
+      return api.get(`/attendance/records${qs ? `?${qs}` : ''}`);
+    }
+    return api.get('/attendance/records');
+  },
   setIntention: (timetableEntry, date, intention) => api.put('/attendance/intentions', { timetableEntry, date, intention }),
   removeIntention: (id) => api.delete(`/attendance/intentions/${encodeURIComponent(id)}`),
   create: (values) => api.post('/attendance/records', values),
@@ -80,6 +98,7 @@ export const studyPlannerApi = {
   overview: () => api.get('/study-planner/overview'),
   dashboard: () => api.get('/study-planner/dashboard'),
   sessions: () => api.get('/study-planner/sessions'),
+  createSession: (values) => api.post('/study-planner/sessions', values),
   preview: () => api.post('/study-planner/preview', {}),
   generate: (values) => api.post('/study-planner/generate', values),
   updateSession: (id, values) => api.put(`/study-planner/sessions/${id}`, values),
@@ -95,6 +114,17 @@ export const organizerApi = {
   create: (values) => api.post('/tasks', values),
   update: (id, values) => api.put(`/tasks/${encodeURIComponent(id)}`, values),
   remove: (id) => api.delete(`/tasks/${encodeURIComponent(id)}`),
+};
+
+export const noteApi = {
+  list: (filters = {}) => {
+    const params = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
+    const query = params.toString();
+    return api.get(`/notes${query ? `?${query}` : ''}`);
+  },
+  create: (values) => api.post('/notes', values),
+  update: (id, values) => api.put(`/notes/${encodeURIComponent(id)}`, values),
+  remove: (id) => api.delete(`/notes/${encodeURIComponent(id)}`),
 };
 
 export const copilotApi = {
@@ -123,7 +153,17 @@ export const documentImportApi = {
     }
     let data = null;
     try { data = await response.json(); } catch {}
-    if (!response.ok) throw new ApiError(data?.message || 'The document could not be processed.', { status: response.status, errors: data?.errors });
+    if (!response.ok) {
+      let fallback = 'The document could not be processed.';
+      if (response.status === 502 || response.status === 504) {
+        fallback = 'Cannot connect to backend server. Please verify the backend is running.';
+      } else if (response.status === 503) {
+        fallback = 'Database service is temporarily unavailable. Please verify MongoDB is running.';
+      } else if (response.status >= 500) {
+        fallback = 'The server encountered an error processing the document.';
+      }
+      throw new ApiError(data?.message || fallback, { status: response.status, errors: data?.errors });
+    }
     return data;
   },
   async previewTimetable(file) {
@@ -145,6 +185,10 @@ export const documentImportApi = {
     if (!response.ok) throw new ApiError(data?.message || 'The timetable file could not be processed.', { status: response.status, errors: data?.errors });
     return data;
   },
+  getTimetableDraft: () => api.get('/imports/timetable/draft'),
+  saveTimetableDraft: (draft) => api.post('/imports/timetable/draft', draft),
+  deleteTimetableDraft: () => api.delete('/imports/timetable/draft'),
+  confirmTimetableImport: (payload) => api.post('/imports/timetable/confirm', payload),
 };
 
 export const authApi = {
