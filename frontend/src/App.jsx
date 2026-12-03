@@ -9,13 +9,15 @@ import StudyPlannerPage from './pages/StudyPlannerPage';
 import OrganizerPage from './pages/OrganizerPage';
 import NotesPage from './pages/NotesPage';
 import CopilotPage from './pages/CopilotPage';
+import { ImportProvider } from './context/ImportContext';
 import MobileBottomNav from './components/MobileBottomNav';
 import MobileDrawer from './components/MobileDrawer';
+import PwaUpdateBanner from './components/PwaUpdateBanner';
 import SplashScreen from './components/SplashScreen';
 
 export default function App() {
   return (
-    <>
+    <ImportProvider>
       <SplashScreen />
       <Routes>
         <Route element={<PublicOnlyRoute />}>
@@ -39,6 +41,7 @@ export default function App() {
       </Routes>
       <MobileDrawer />
       <MobileBottomNav />
-    </>
+      <PwaUpdateBanner />
+    </ImportProvider>
   );
 }

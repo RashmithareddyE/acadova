@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
@@ -7,6 +7,11 @@ export default function MobileBottomNav() {
   const location = useLocation();
   const [sheetOpen, setSheetOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+
+  // Ensure bottom sheet never remains open across route transitions (including browser back/forward).
+  useEffect(() => {
+    setSheetOpen(false);
+  }, [location.pathname]);
 
   if (!user) return null;
 

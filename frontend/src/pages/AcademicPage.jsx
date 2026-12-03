@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import Brand from '../components/Brand';
 import { PageLoader, Spinner } from '../components/Loaders';
@@ -99,8 +99,10 @@ export default function AcademicPage({ resource }) {
   const [calendarDate, setCalendarDate] = useState(() => new Date());
   const [timetableDayFilter, setTimetableDayFilter] = useState('all');
   const [syllabusSubjectFilter, setSyllabusSubjectFilter] = useState('all');
+  const loadRequestRef = useRef(0);
 
   const load = useCallback(async () => {
+    const reqId = ++loadRequestRef.current;
     setLoading(true);
     setError('');
     try {
@@ -108,10 +110,15 @@ export default function AcademicPage({ resource }) {
         academicApi.list(resource),
         resource === 'subjects' ? Promise.resolve({ records: [] }) : academicApi.list('subjects'),
       ]);
+      if (loadRequestRef.current !== reqId) return;
       setRecords(result.records || []);
       setSubjects(subjectResult.records || []);
-    } catch (err) { setError(err.message); }
-    finally { setLoading(false); }
+    } catch (err) {
+      if (loadRequestRef.current !== reqId) return;
+      setError(err.message);
+    } finally {
+      if (loadRequestRef.current === reqId) setLoading(false);
+    }
   }, [resource]);
 
   useEffect(() => { load(); }, [load]);
@@ -333,7 +340,7 @@ export default function AcademicPage({ resource }) {
     <main className="dash__main"><div className="academic-heading"><div><p className="eyebrow"><Link to="/dashboard">Dashboard</Link> / Academic data</p><h1 className="dash__title">{config.title}</h1><p className="dash__lead">Create, update, and organize your academic information.</p></div>{resource === 'timetable' && orderedRecords.length > 0 && <button type="button" className="btn btn--ghost" onClick={exportTimetableCsv}>Export Timetable (CSV)</button>}</div>
       {error && <div className="alert" role="alert">{error}</div>}
       {resource === 'timetable' && <TimetableImport subjects={subjects} onImported={load} />}
-      {(resource === 'calendar' || resource === 'exams' || resource === 'syllabus') && <AcademicImport kind={resource} subjects={subjects} records={records} onImported={load} />}
+      {(resource === 'calendar' || resource === 'exams' || resource === 'syllabus') && <AcademicImport key={resource} kind={resource} subjects={subjects} records={records} onImported={load} />}
       <section className="academic-form card" id="timetable-manual-entry"><h2>{editing ? `Edit ${config.singular}` : `Add ${config.singular}`}</h2>
         {(resource === 'timetable' || resource === 'exams' || resource === 'syllabus') && subjects.length === 0 && <p className="academic-note">Add a subject before creating {resource === 'exams' ? 'an exam' : resource === 'syllabus' ? 'syllabus topics' : 'a class'}.</p>}
         <form onSubmit={submit} className="academic-fields">{config.fields.map(renderInput)}<div className="academic-actions"><button className="btn btn--primary" disabled={saving || ((resource === 'timetable' || resource === 'exams' || resource === 'syllabus') && !subjects.length)}>{saving && <Spinner label="Saving" />}{editing ? 'Save changes' : `Add ${config.singular}`}</button>{editing && <button type="button" className="btn btn--ghost" onClick={resetForm}>Cancel edit</button>}</div></form>

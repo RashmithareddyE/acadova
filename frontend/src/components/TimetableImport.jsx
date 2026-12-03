@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { useImports } from '../context/ImportContext';
 import { Spinner } from './Loaders';
 import SubjectPicker from './SubjectPicker';
 import { documentImportApi } from '../lib/api';
@@ -96,77 +96,45 @@ function getRowClassification(row, rowIssues = []) {
 }
 
 export default function TimetableImport({ subjects = [], onImported }) {
-  const [file, setFile] = useState(null);
-  const [fileName, setFileName] = useState('');
-  const [rows, setRows] = useState([]);
-  const [method, setMethod] = useState('');
-  const [warnings, setWarnings] = useState([]);
-  const [selectedSection, setSelectedSection] = useState('');
-  const [notice, setNotice] = useState('');
-  const [error, setError] = useState('');
-  const [parsing, setParsing] = useState(false);
-  const [isImporting, setIsImporting] = useState(false);
+  const {
+    imports,
+    updateSlot,
+    registerOnImported,
+    restoreTimetableDraftOnce,
+    startTimetablePreview,
+    confirmTimetableSave,
+    discardTimetableDraft,
+  } = useImports();
+
+  const {
+    file,
+    fileName,
+    rows,
+    method,
+    warnings,
+    selectedSection,
+    notice,
+    error,
+    parsing,
+    isImporting,
+    draftRestored,
+  } = imports.timetable;
+
   const [previewUrl, setPreviewUrl] = useState('');
-  const initialLoadDone = useRef(false);
 
-  // Restore draft on mount
+  useEffect(() => registerOnImported('timetable', onImported), [onImported, registerOnImported]);
+
+  // Restore draft once per session (without clobbering active or completed extractions).
   useEffect(() => {
-    let active = true;
-    async function restoreDraft() {
-      let localDraft = null;
-      try {
-        const stored = localStorage.getItem(DRAFT_STORAGE_KEY);
-        if (stored) localDraft = JSON.parse(stored);
-      } catch (e) {
-        console.warn('Could not read local draft:', e);
-      }
-
-      let serverDraft = null;
-      try {
-        const res = await documentImportApi.getTimetableDraft();
-        if (res?.draft) serverDraft = res.draft;
-      } catch (e) {
-        console.warn('Could not fetch server draft:', e);
-      }
-
-      if (!active) return;
-
-      let bestDraft = null;
-      if (localDraft && serverDraft) {
-        const localTime = new Date(localDraft.updatedAt || 0).getTime();
-        const serverTime = new Date(serverDraft.updatedAt || 0).getTime();
-        bestDraft = localTime >= serverTime ? localDraft : serverDraft;
-      } else {
-        bestDraft = serverDraft || localDraft;
-      }
-
-      if (bestDraft && Array.isArray(bestDraft.rows) && bestDraft.rows.length > 0) {
-        setRows(bestDraft.rows.map((row, index) => ({
-          ...row,
-          key: row.key || row.id || `draft-${row.weekday ?? 'd'}-${row.startTime || 't'}-${row.endTime || 't'}-${index + 1}`,
-          sourceLine: row.sourceLine || index + 1,
-          subjectId: row.subjectId || findSubject(row, subjects),
-          saved: Boolean(row.saved),
-        })));
-        if (bestDraft.warnings) setWarnings(bestDraft.warnings);
-        if (bestDraft.method) setMethod(bestDraft.method);
-        if (bestDraft.selectedSection) setSelectedSection(bestDraft.selectedSection);
-        if (bestDraft.fileName) setFileName(bestDraft.fileName);
-        setNotice('Restored your latest corrected timetable draft.');
-      }
-      initialLoadDone.current = true;
-    }
-
-    restoreDraft();
-    return () => { active = false; };
-  }, []);
+    restoreTimetableDraftOnce(subjects);
+  }, [restoreTimetableDraftOnce, subjects]);
 
   // Synchronise existing subjects when subjects list updates
   useEffect(() => {
     if (!rows.length || !subjects.length) return;
-    setRows((current) => {
+    updateSlot('timetable', (current) => {
       let changed = false;
-      const updated = current.map((row) => {
+      const updated = current.rows.map((row) => {
         if (!row.subjectId) {
           const matched = findSubject(row, subjects);
           if (matched) {
@@ -176,13 +144,13 @@ export default function TimetableImport({ subjects = [], onImported }) {
         }
         return row;
       });
-      return changed ? updated : current;
+      return changed ? { ...current, rows: updated } : current;
     });
-  }, [subjects]);
+  }, [subjects, rows.length, updateSlot]);
 
   // Persist draft to localStorage & server whenever rows change
   useEffect(() => {
-    if (!initialLoadDone.current || !rows.length) return;
+    if (!draftRestored || parsing || isImporting || !rows.length) return;
     const unsavedRows = rows.filter((r) => !r.saved);
     if (!unsavedRows.length) return; // Do not recreate draft if all rows are already saved
 
@@ -213,7 +181,7 @@ export default function TimetableImport({ subjects = [], onImported }) {
       // Flush draft save to server on unmount / navigation
       documentImportApi.saveTimetableDraft(draftData).catch(() => {});
     };
-  }, [rows, warnings, method, selectedSection, file, fileName]);
+  }, [draftRestored, parsing, isImporting, rows, warnings, method, selectedSection, file, fileName]);
 
   useEffect(() => {
     if (!file || !(/\.pdf$/i.test(file.name) || /^image\//.test(file.type))) {
@@ -225,159 +193,89 @@ export default function TimetableImport({ subjects = [], onImported }) {
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
-  async function preview(event) {
+  function preview(event) {
     event.preventDefault();
-    if (!file) { setError('Choose a timetable file first.'); return; }
-    if (file.size > 25 * 1024 * 1024) { setError('Files must be 25 MB or smaller.'); return; }
-    setError(''); setNotice(''); setRows([]); setWarnings([]); setParsing(true);
-    setFileName(file.name);
-    try {
-      const result = await documentImportApi.previewTimetable(file);
-      setMethod(result.extraction?.method || 'text extraction');
-      setWarnings(result.extraction?.warnings || []);
-      const extractedRows = result.rows || [];
-      const sections = [...new Set(extractedRows.map((row) => row.section).filter(Boolean))];
-      setSelectedSection(sections.length > 1 ? sections[0] : '');
-      const mappedRows = extractedRows.map((row, index) => ({
-        ...row,
-        key: row.id || `${Date.now()}-${index}`,
-        sourceLine: index + 1,
-        subjectId: findSubject(row, subjects),
-        saved: false,
-        rawText: row.rawText || row.originalText || row.subjectName,
-        confidence: Number.isFinite(row.confidence) ? row.confidence : 100,
-        facultyCandidates: row.facultyCandidates || (row.teacher ? [row.teacher] : []),
-      }));
-      setRows(mappedRows);
-      setNotice(result.message || 'Review every row before saving.');
-    } catch (err) { setError(err.message); }
-    finally { setParsing(false); }
+    startTimetablePreview(file, subjects);
   }
 
   function changeRow(key, field, value) {
-    setRows((current) => current.map((row) => {
-      if (row.key !== key) return row;
-      const next = { ...row, [field]: value, saved: false };
-      if (next.status === 'invalid') next.status = 'needs-review';
-      next.issues = (row.issues || []).filter((issue) => !FIELD_ISSUES.has(issue));
-      if (field === 'subjectId') {
-        const selected = subjects.find((subject) => String(subject._id || subject.id) === String(value));
-        if (selected) {
-          next.subjectName = selected.name;
-          next.subjectCode = selected.code;
-          if (selected.teacher && !next.teacher) {
-            next.teacher = selected.teacher;
+    updateSlot('timetable', (current) => ({
+      ...current,
+      rows: current.rows.map((row) => {
+        if (row.key !== key) return row;
+        const next = { ...row, [field]: value, saved: false };
+        if (next.status === 'invalid') next.status = 'needs-review';
+        next.issues = (row.issues || []).filter((issue) => !FIELD_ISSUES.has(issue));
+        if (field === 'subjectId') {
+          const selected = subjects.find((subject) => String(subject._id || subject.id) === String(value));
+          if (selected) {
+            next.subjectName = selected.name;
+            next.subjectCode = selected.code;
+            if (selected.teacher && !next.teacher) {
+              next.teacher = selected.teacher;
+            }
           }
+        } else if (field === 'subjectName' || field === 'subjectCode') {
+          const matchedId = findSubject(next, subjects);
+          next.subjectId = matchedId || '';
         }
-      } else if (field === 'subjectName' || field === 'subjectCode') {
-        const matchedId = findSubject(next, subjects);
-        next.subjectId = matchedId || '';
-      }
-      return next;
+        return next;
+      }),
     }));
   }
 
-  function removeRow(key) { setRows((current) => current.filter((row) => row.key !== key)); }
+  function removeRow(key) {
+    updateSlot('timetable', (current) => ({
+      ...current,
+      rows: current.rows.filter((row) => row.key !== key),
+    }));
+  }
 
   function removeInvalidRows() {
     const issues = validateRows(rows.filter((r) => !r.isBreakPeriod && (!selectedSection || !r.section || r.section === selectedSection)), subjects);
-    setRows((current) => current.filter((row) => {
-      if (row.isBreakPeriod || (selectedSection && row.section && row.section !== selectedSection)) return true;
-      const rowIssues = issues.get(row.key) || [];
-      return getRowClassification(row, rowIssues) !== 'invalid';
+    updateSlot('timetable', (current) => ({
+      ...current,
+      rows: current.rows.filter((row) => {
+        if (row.isBreakPeriod || (selectedSection && row.section && row.section !== selectedSection)) return true;
+        const rowIssues = issues.get(row.key) || [];
+        return getRowClassification(row, rowIssues) !== 'invalid';
+      }),
     }));
   }
 
   function addRow() {
-    setRows((current) => [...current, {
-      key: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      subjectName: '',
-      subjectCode: '',
-      subjectId: '',
-      weekday: 0,
-      startTime: '09:00',
-      endTime: '10:00',
-      location: '',
-      teacher: '',
-      facultyCandidates: [],
-      sessionType: 'lecture',
-      section: selectedSection,
-      sourceLine: current.length + 1,
-      issues: [],
-      saved: false,
-      rawText: '',
-      confidence: 100,
-      status: 'valid',
-    }]);
+    updateSlot('timetable', (current) => ({
+      ...current,
+      rows: [...current.rows, {
+        key: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        subjectName: '',
+        subjectCode: '',
+        subjectId: '',
+        weekday: 0,
+        startTime: '09:00',
+        endTime: '10:00',
+        location: '',
+        teacher: '',
+        facultyCandidates: [],
+        sessionType: 'lecture',
+        section: selectedSection,
+        sourceLine: current.rows.length + 1,
+        issues: [],
+        saved: false,
+        rawText: '',
+        confidence: 100,
+        status: 'valid',
+      }],
+    }));
   }
 
   async function discardDraft() {
     if (!window.confirm('Discard all current timetable entries and start fresh?')) return;
-    setRows([]);
-    setWarnings([]);
-    setMethod('');
-    setNotice('');
-    setError('');
-    try { localStorage.removeItem(DRAFT_STORAGE_KEY); } catch {}
-    await documentImportApi.deleteTimetableDraft().catch(() => {});
+    await discardTimetableDraft();
   }
 
-  async function confirmSave() {
-    const classesToImport = visibleRows;
-    if (!classesToImport.length) {
-      setError('No timetable rows found to import.');
-      return;
-    }
-
-    // Check for hard invalid rows (missing subject, weekday, or start/end times)
-    const hardInvalid = classesToImport.find((row) => {
-      if (!row.subjectName?.trim() && !row.subjectCode?.trim()) return true;
-      if (row.weekday == null || row.weekday === '' || !Number.isInteger(Number(row.weekday)) || Number(row.weekday) < 0 || Number(row.weekday) > 6) return true;
-      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(row.startTime || '') || !/^([01]\d|2[0-3]):[0-5]\d$/.test(row.endTime || '') || row.startTime >= row.endTime) return true;
-      return false;
-    });
-
-    if (hardInvalid) {
-      const desc = !hardInvalid.subjectName?.trim() && !hardInvalid.subjectCode?.trim()
-        ? 'missing subject name or code'
-        : (hardInvalid.weekday == null || hardInvalid.weekday === '')
-        ? 'missing weekday'
-        : 'missing or invalid start/end time';
-      setError(`Cannot import: Row #${hardInvalid.sourceLine || 'unknown'} has ${desc}. Please correct or remove invalid rows first.`);
-      return;
-    }
-
-    setIsImporting(true);
-    setError('');
-    setNotice('');
-
-    try {
-      const result = await documentImportApi.confirmTimetableImport({
-        rows: classesToImport,
-        autoCreateSubjects: true,
-      });
-
-      try { localStorage.removeItem(DRAFT_STORAGE_KEY); } catch {}
-      await documentImportApi.deleteTimetableDraft().catch(() => {});
-
-      setRows((current) => current.map((item) => ({ ...item, saved: true })));
-
-      if (typeof onImported === 'function') {
-        try {
-          await onImported();
-        } catch (onImportedErr) {
-          console.warn('onImported hook warning:', onImportedErr);
-        }
-      }
-
-      const createdNote = result?.createdSubjectsCount > 0 ? ` and created ${result.createdSubjectsCount} new subject(s)` : '';
-      setNotice(`Successfully imported ${result?.count ?? classesToImport.length} timetable class(es)${createdNote} into Acadova!`);
-    } catch (err) {
-      console.error('Confirm and Import error:', err);
-      setError(err?.message || 'Failed to import timetable to Acadova. Check server connection or logs.');
-    } finally {
-      setIsImporting(false);
-    }
+  function confirmSave() {
+    confirmTimetableSave(visibleRows);
   }
 
   const breakPeriods = rows.filter((row) => row.isBreakPeriod);
@@ -428,29 +326,32 @@ export default function TimetableImport({ subjects = [], onImported }) {
             type="file"
             accept={FILE_ACCEPT}
             capture="environment"
+            disabled={parsing || isImporting}
             onChange={(event) => {
               const selected = event.target.files?.[0] || null;
-              setFile(selected);
-              if (selected) setFileName(selected.name);
-              setRows([]);
-              setWarnings([]);
-              setError('');
-              setNotice('');
+              updateSlot('timetable', {
+                file: selected,
+                ...(selected ? { fileName: selected.name } : {}),
+                rows: [],
+                warnings: [],
+                error: '',
+                notice: '',
+              });
             }}
           />
         </label>
         <p className="upload-hint">Maximum 25 MB. Images and scanned PDFs use local OCR; digital PDFs and spreadsheets are read directly. No paid vision API is used. Uploaded documents are not stored.</p>
-        {!file && fileName && rows.length > 0 && (
-          <p className="upload-hint"><strong>Current draft source file:</strong> {fileName}</p>
+        {!file && fileName && (parsing || rows.length > 0) && (
+          <p className="upload-hint"><strong>Current source file:</strong> {fileName}</p>
         )}
-        <button className="btn btn--primary" disabled={parsing || !file}>
+        <button className="btn btn--primary" disabled={parsing || isImporting || !file}>
           {parsing && <Spinner label="Extracting" />}
           {parsing ? 'Extracting timetable → Converting to CSV…' : 'Extract preview'}
         </button>
       </form>
       {error && <div className="alert" role="alert">{error}</div>}
       {error && !rows.length && (
-        <button type="button" className="btn btn--ghost" onClick={() => { setError(''); setNotice('Add the classes you can read, correct each field, then confirm to save.'); setMethod('Manual entry'); addRow(); }}>
+        <button type="button" className="btn btn--ghost" onClick={() => { updateSlot('timetable', { error: '', notice: 'Add the classes you can read, correct each field, then confirm to save.', method: 'Manual entry' }); addRow(); }}>
           Start manual timetable preview
         </button>
       )}
@@ -485,7 +386,7 @@ export default function TimetableImport({ subjects = [], onImported }) {
           {sections.length > 1 && (
             <label className="field">
               Timetable section
-              <select value={selectedSection} onChange={(event) => setSelectedSection(event.target.value)}>
+              <select value={selectedSection} onChange={(event) => updateSlot('timetable', { selectedSection: event.target.value })}>
                 <option value="">All sections</option>
                 {sections.map((section) => <option key={section} value={section}>{section}</option>)}
               </select>
@@ -661,14 +562,14 @@ export default function TimetableImport({ subjects = [], onImported }) {
                 <button
                   type="button"
                   className="btn btn--primary"
-                  onClick={() => { setRows([]); setNotice(''); setFile(null); setFileName(''); }}
+                  onClick={() => updateSlot('timetable', { rows: [], notice: '', file: null, fileName: '' })}
                 >
                   ✓ Timetable Imported — Clear Import View
                 </button>
                 <button
                   type="button"
                   className="btn btn--ghost"
-                  onClick={() => { setRows([]); setNotice(''); setFile(null); setFileName(''); }}
+                  onClick={() => updateSlot('timetable', { rows: [], notice: '', file: null, fileName: '' })}
                 >
                   Upload another timetable
                 </button>
